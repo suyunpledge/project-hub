@@ -11,7 +11,7 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import core, github, manage, search
+from . import core, github, manage, push_review, search
 
 STATIC = os.path.join(os.path.dirname(__file__), "static")
 RUNS: dict[str, core.Run] = {}          # project id -> latest run
@@ -30,7 +30,8 @@ def api_get(path: str, q: dict) -> object:
     parts = [unquote(part) for part in path.strip("/").split("/")[1:]]
     one = lambda k, d=None: q.get(k, [d])[0]  # noqa: E731
     if parts == ["config"]:
-        return {"previewPort": PREVIEW_PORT, "root": str(core.ROOT)}
+        return {"previewPort": PREVIEW_PORT, "root": str(core.ROOT),
+                "cliDirectory": str(core.ROOT.parent if core.INSTALLED else core.ROOT), "installed": core.INSTALLED}
     if parts == ["registry"]:
         reg = core.load_registry()
         reg.pop("pushPreviews", None)
@@ -70,6 +71,8 @@ def api_get(path: str, q: dict) -> object:
             return core.git_log(root, one("ref", "HEAD"), int(one("n", "80")), one("path"))
         if sub == "commit":
             return core.git_show_commit(root, one("sha"))
+        if sub == "push-review":
+            return push_review.read(proj, one("previewId"), status_only=one("statusOnly") == "1")
         if sub == "diff":
             return {"diff": core.git_diff(root, one("path"), one("staged") == "1")}
         if sub == "problems":
@@ -116,6 +119,10 @@ def api_post(path: str, body: dict) -> object:
     if len(parts) >= 3 and parts[0] == "projects":
         proj = _project(parts[1])
         root, action = proj["path"], parts[2]
+        if action == "confirm-push":
+            return core.push_project(proj, None, None, None, False, body.get("previewId"), use_preview_target=True)
+        if action == "decline-push":
+            return core.decline_preview(proj["id"], body.get("previewId"), body.get("reviewNote", ""))
         if action == "pin":
             manage.set_pinned([proj["id"]], bool(body.get("pinned", True)))
             return {"ok": True}
@@ -246,7 +253,12 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self._json(200, fn())
         except core.HubError as e:
-            self._json(400, {"error": str(e)})
+            if (e.details.get("reason") == "superseded"
+                    or e.details.get("code") in ("preview_already_pushed", "preview_declined")
+                    or (e.details.get("status") == "reconcile" and e.details.get("destinations"))):
+                self._json(409, {**e.details, "error": str(e)})
+            else:
+                self._json(400, {"error": str(e)})
         except (KeyError, ValueError, OSError) as e:
             self._json(400, {"error": f"{type(e).__name__}: {e}"})
         except Exception as e:  # pragma: no cover

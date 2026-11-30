@@ -10,6 +10,20 @@ import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import quote
+
+
+def destination_plan(snapshot: dict) -> list[dict]:
+    return [{"url": url, "base": tip,
+             "action": "skip" if tip == snapshot["sha"] else "update" if tip else "create"}
+            for url, tip in zip(snapshot["pushUrls"], snapshot["tips"])]
+
+
+def handoff(snapshot: dict) -> dict:
+    pid, token = snapshot["project"], snapshot["previewId"]
+    return {"reviewFragment": f"#{quote(pid, safe='')}:push:{token}",
+            "pushArguments": {"project": "id:" + pid, "branch": snapshot["branch"],
+                              "remote": snapshot["remote"], "to": snapshot["target"], "previewId": token}}
 
 
 def url_hash(url: str) -> str:

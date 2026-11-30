@@ -138,13 +138,13 @@ def main() -> None:
     payload = BUILD / "payload"
     stage_runtime(runtime_zip, payload / "runtime")
     stage_app(payload / "app")
-    (payload / "hub.cmd").write_text('@echo off\r\n"%~dp0runtime\\python.exe" "%~dp0app\\hub.py" %*\r\n', "utf-8")
+    (payload / "hub.cmd").write_bytes(b'@echo off\r\n"%~dp0runtime\\python.exe" "%~dp0app\\hub.py" %*\r\n')
     compile_cs(HERE / "Launcher.cs", payload / "ProjectHub.exe", target="winexe", icon=icon)
 
     # smoke test the staged app with the bundled runtime before packaging
     r = subprocess.run([str(payload / "runtime" / "python.exe"), str(payload / "app" / "hub.py"), "--help"],
                        capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if r.returncode or "mcp" not in r.stdout:
+    if r.returncode or any(command not in r.stdout for command in ("mcp", "push-review")):
         sys.exit(f"打包后的程序无法用内置 Python 运行：\n{r.stdout}\n{r.stderr}")
 
     zip_dir(payload, BUILD / "payload.zip")

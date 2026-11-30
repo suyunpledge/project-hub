@@ -10,7 +10,11 @@ async function api(path, body) {
   const opt = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json", "X-Hub": "1" }, body: JSON.stringify(body) };
   const r = await fetch("/api/" + path, opt);
   const data = await r.json();
-  if (!r.ok) throw new Error(data.error || r.statusText);
+  if (!r.ok) {
+    const error = new Error(data.error || r.statusText);
+    if (r.status === 409) error.receipt = data;
+    throw error;
+  }
   return data;
 }
 const qs = (o) => Object.entries(o).filter(([, v]) => v !== undefined && v !== null && v !== "").map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&");
@@ -163,7 +167,7 @@ async function selectProject(pid, keepTab = false) {
   if (pid === S.pid && S.proj) return;
   if (!canLeaveFile()) return;
   S.pid = pid;
-  location.hash = pid;
+  if (!keepTab) location.hash = pid;
   S.openFile = null; S.fileRef = ""; S.expanded = Object.create(null); S.chgSel = null; S.unchecked = new Set();
   resetViewer();
   S.proj = null; S.files = []; S.problems = [];
@@ -264,12 +268,13 @@ $("#p-stats").onchange = guard(async (ev) => {
   finally { await refreshProject(); await loadFiles(); }
 });
 
-function switchTab(tab) {
+function switchTab(tab, previewId = null) {
   S.tab = tab;
   $$("#tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
   $$(".tab").forEach((t) => (t.hidden = t.id !== "tab-" + tab));
   if (tab === "changes") renderChanges();
   if (tab === "history") loadHistory();
+  if (tab === "push") loadPushReview(previewId);
   if (tab === "problems") renderProblems();
 }
 
@@ -475,6 +480,176 @@ function renderDiff(diff) {
     return c ? `<span class="${c}">${esc(l)}</span>` : esc(l);
   }).join("\n") + "</pre>";
 }
+
+/* ------------------------------------------------------------ push review */
+
+let reviewSequence = 0, reviewToken = null;
+const activeReviews = new Set();
+const reviewBody = $("#review-body");
+const reviewActions = {skip: "跳过（已是目标提交）", update: "更新分支", create: "新建分支"};
+const reviewStates = {
+  empty: "这个项目没有待审核的预演。请先让 Agent 预演推送，再刷新此页。",
+  expired: "此预演已过期。请重新预演，再打开新编号。",
+  superseded: "此预演已被替代，现仅供查阅。",
+  pushed: "此预演已完成推送。",
+  declined: "审核人已退回此预演。",
+};
+
+function comparisonHtml(review, comparison) {
+  const rows = review.destinations.filter((row) => row.base === comparison.base);
+  const targets = rows.map((row) => `<li><code>${esc(row.url)}</code> · ${reviewActions[row.action]}</li>`).join("");
+  let content = "";
+  if (comparison.error) content = `<p class="review-notice">${esc(comparison.error)}</p>`;
+  else if (comparison.commitCount || comparison.fileCount) {
+    const commits = comparison.commits.map((c) => `<details data-sha="${esc(c.sha)}"><summary><code>${esc(c.short)}</code> ${esc(c.subject)} · ${esc(c.author)}</summary><div class="diff"></div></details>`).join("");
+    const files = comparison.files.map((f) => `<li><code>${esc(f.path)}</code> · ${f.added === "-" ? "二进制文件" : `+${esc(f.added)} / −${esc(f.deleted)}`}</li>`).join("");
+    content = `<h4>${comparison.commitCount} 个提交 · ${comparison.fileCount} 个变更文件</h4>` +
+      commits + (comparison.commitCount > comparison.commits.length ? "<p>仅显示最近 30 个提交</p>" : "") +
+      `<details><summary>查看文件变更统计</summary><ul>${files}</ul></details>` +
+      (comparison.fileCount > comparison.files.length ? "<p>仅显示前 80 个文件</p>" : "");
+  }
+  return `<section><strong>${comparison.base ? "预演时的远端提交 " + esc(comparison.base.slice(0, 12)) : "预演时目标分支尚不存在"}</strong><ul>${targets}</ul>${content}</section>`;
+}
+
+function deliveryHtml(delivery, archived = false) {
+  if (!delivery) return "";
+  const labels = {pushed: "本次已推送", not_attempted: "本次未推送", unknown: "是否收到待核实",
+    at_target: "已核实远端收到", pending: "远端尚未达到目标提交", changed: "远端状态已变化", rejected: "远端拒收"};
+  const items = delivery.destinations.map((row) => {
+    const label = row.verifiedAfterDisconnect ? "断线后已核实收到" : labels[row.status];
+    const previous = row.lastPushStatus === "not_attempted" && row.status !== "not_attempted" ? " · 上次未推送" : "";
+    return `<li><code>${esc(row.url)}</code> · ${esc(label)}${previous}</li>`;
+  }).join("");
+  const title = archived ? "此预演被替代时的地址状态" : "各地址最近的推送或核对结果";
+  return `<section><h4>${title}</h4><ul>${items}</ul>` +
+    (!archived && delivery.hint ? `<p>${esc(delivery.hint)}</p>` : "") + "</section>";
+}
+
+function previewLink(pid, token) {
+  const hash = "#" + encodeURIComponent(pid) + ":push:" + encodeURIComponent(token);
+  return `<a href="${esc(hash)}"><code>${esc(token)}</code></a>`;
+}
+
+async function loadPushReview(token = null, receipt = null, notice = "") {
+  const seq = ++reviewSequence, pid = S.pid;
+  const current = () => seq === reviewSequence && pid === S.pid && S.tab === "push";
+  const endpoint = `projects/${encodeURIComponent(pid)}`;
+  reviewToken = token;
+  $("#review-copy").hidden = true;
+  reviewBody.textContent = "正在读取预演…";
+  try {
+    const r = receipt || await api(endpoint + "/push-review?" + qs({previewId: token}));
+    if (!current()) return;
+    reviewToken = r.previewId || null;
+    history.replaceState(null, "", `#${encodeURIComponent(pid)}:push` + (r.previewId ? ":" + r.previewId : ""));
+    $("#review-copy").hidden = !r.previewId;
+    const head = r.sha ? `<h3>${esc(r.branch)} → ${esc(r.remote)}/${esc(r.target)}</h3><p>提交 <code>${esc(r.sha)}</code><br>预演编号 <code>${esc(r.previewId)}</code></p>` +
+      (r.replacesPreviewId ? `<p>上一份预演 ${previewLink(pid, r.replacesPreviewId)}</p>` : "") : "";
+    if (reviewStates[r.status]) {
+      const planTitle = r.status === "declined" ? "退回前的预演计划" : r.status === "superseded" ? "被替代前的预演计划" : "";
+      const urls = (r.pushUrls || []).map((url, i) => {
+        const row = r.destinations?.[i];
+        const label = planTitle ? reviewActions[row?.action] :
+          row?.verifiedAfterDisconnect || r.recovered ? "已核实远端收到" :
+          row?.status === "at_target" ? "已是目标提交，已跳过" : row?.status === "pushed" ? "本次已推送" : "";
+        return `<li>${esc(url)}${label ? " · " + label : ""}</li>`;
+      }).join("");
+      reviewBody.innerHTML = head + `<p>${reviewStates[r.status]}</p>` +
+        (r.supersededBy ? `<p>查看替代此编号的预演 ${previewLink(pid, r.supersededBy)}</p>` : "") +
+        (r.delivery ? deliveryHtml(r.delivery, r.status === "superseded") :
+          (planTitle && r.destinations ? `<h4>${planTitle}</h4>` : "") + `<ul>${urls}</ul>`) +
+        (notice ? `<p class="review-notice">${esc(notice)}</p>` : "") +
+        (r.status === "declined" ? `<h4>审核意见</h4><p class="review-note">${esc(r.reviewNote || "未填写意见")}</p>` : "");
+      if (r.status === "superseded" && !r.supersededBy) {
+        reviewBody.append("这份历史记录未保存替代编号。查看项目当前预演时，请向 Agent 核对编号。");
+      }
+      if (!r.supersededBy && ["expired", "superseded", "declined"].includes(r.status)) {
+        const latest = h("button", {className: "ghost small", textContent: "查看当前预演"});
+        latest.onclick = () => loadPushReview();
+        reviewBody.append(latest);
+      }
+      return;
+    }
+    const retry = r.status === "reconcile";
+    const skip = r.destinations.every((d) => d.action === "skip");
+    const action = retry ? "核实推送结果并继续" : skip ? "确认远端状态" : "确认并推送";
+    const note = retry ? "推送已开始，无法退回。最终回执待确认。" :
+      `此预演待审核，有效至 ${new Date(r.expiresAt * 1000).toLocaleTimeString()}。正式推送时会再次核对目标。`;
+    const comparisons = r.comparisons.map((c) => comparisonHtml(r, c)).join("");
+    const needsPreview = ["push_partially_applied", "preview_stale"].includes(r.delivery?.code);
+    reviewBody.innerHTML = head + `<p class="muted">${esc(note)}</p>` + deliveryHtml(r.delivery) +
+      (retry ? `<details><summary>查看原预演计划</summary>${comparisons}</details>` : comparisons) +
+      `<button id="review-confirm" class="primary" ${needsPreview ? "disabled" : ""}>${needsPreview ? "需重新预演" : action}</button>` +
+      (retry ? "" : '<details><summary>退回给 Agent</summary><label>审核意见（选填） <textarea id="review-note" rows="2" maxlength="500"></textarea></label> <button id="review-decline">退回此预演</button></details>') +
+      `<p id="review-result" role="status" class="review-notice">${esc(notice)}</p>`;
+    for (const detail of $$("details[data-sha]", reviewBody)) {
+      detail.ontoggle = async () => {
+        if (!detail.open || detail.dataset.loaded) return;
+        detail.dataset.loaded = "1";
+        const box = $(".diff", detail);
+        box.textContent = "正在读取提交差异…";
+        try {
+          const d = await api(endpoint + "/commit?" + qs({sha: detail.dataset.sha}));
+          box.innerHTML = renderDiff(d.diff) || "此提交没有可显示的文本差异";
+          if (d.diff.length >= 400000) box.append("仅显示差异的前 400000 个字符");
+        } catch (e) { box.textContent = e.message; delete detail.dataset.loaded; }
+      };
+    }
+    const submit = async (decline) => {
+      if (activeReviews.has(r.previewId)) return;
+      activeReviews.add(r.previewId);
+      for (const button of $$("button", reviewBody)) button.disabled = true;
+      $("#review-result").textContent = decline ? "正在提交退回请求，等待最终回执…" : "正在核对远端并执行，请稍候…";
+      const stillViewing = () => S.tab === "push" && S.pid === pid && reviewToken === r.previewId;
+      let outcome, message = "";
+      try {
+        const body = {previewId: r.previewId};
+        if (decline) body.reviewNote = $("#review-note").value;
+        outcome = await api(endpoint + (decline ? "/decline-push" : "/confirm-push"), body);
+      } catch (e) {
+        outcome = e.receipt;
+        message = e.message;
+        if (outcome?.status === "superseded") message = decline ? "本次退回未生效。" : "本次确认未执行推送。";
+        if (outcome?.status === "declined") message = decline ? "该编号已退回，已保留原审核意见。" : "本次确认未执行推送。";
+        if (decline && outcome?.status === "pushed") message = "提交已推送，本次退回未生效。";
+        if (decline && outcome?.status === "reconcile") message = "本次退回未生效，请核对各地址的结果。";
+      } finally {
+        activeReviews.delete(r.previewId);
+      }
+      if (stillViewing()) {
+        const pinned = outcome?.previewId === r.previewId && outcome.project === pid && reviewStates[outcome.status];
+        await loadPushReview(r.previewId, pinned ? outcome : null, message);
+      }
+    };
+    $("#review-confirm").onclick = () => submit(false);
+    if (!retry) $("#review-decline").onclick = () => submit(true);
+    if (activeReviews.has(r.previewId)) {
+      for (const button of $$("button", reviewBody)) button.disabled = true;
+      $("#review-result").textContent = "正在处理此预演，请稍候…";
+    }
+    // Watch this exact ID. Reading its status never contacts Git or replaces an unchanged review form.
+    const pollStatus = async () => {
+      if (!current()) return;
+      if (!document.hidden && !activeReviews.has(r.previewId)) {
+        try {
+          const next = await api(endpoint + "/push-review?" + qs({previewId: r.previewId, statusOnly: 1}));
+          if (current() && !activeReviews.has(r.previewId) &&
+              (next.status !== r.status || JSON.stringify(next.delivery) !== JSON.stringify(r.delivery))) {
+            await loadPushReview(r.previewId, reviewStates[next.status] ? next : null);
+            return;
+          }
+        } catch { /* A transient read failure leaves the pinned review in place. */ }
+      }
+      if (current()) setTimeout(pollStatus, 2500);
+    };
+    setTimeout(pollStatus, 2500);
+  } catch (e) { if (current()) reviewBody.textContent = [notice, e.message].filter(Boolean).join("\n"); }
+}
+$("#review-refresh").onclick = () => loadPushReview(reviewToken);
+$("#review-copy").onclick = guard(async () => {
+  await navigator.clipboard.writeText(location.href);
+  toast("已复制此预演的审核链接");
+});
 
 /* ------------------------------------------------------------ history */
 
@@ -789,30 +964,39 @@ const settingsDialog = guard(async () => {
 
 function agentHelp() {
   const pid = S.pid ? "id:" + S.pid : "<项目>";
-  dialog("给 Agent 的用法", `<p class="hint">Agent 在终端里调用（无需本页打开）。&lt;项目&gt; 可以是 id、名称或路径；加 <code>--json</code> 得到机器可读输出。</p><pre>cd ${esc(S.cfg.root)}
-python hub.py find "关键词" --json
-python hub.py tag ${esc(pid)} --add 待发布
-python hub.py find --tag 待发布 --json
-python hub.py status ${esc(pid)}
+  const cli = S.cfg.installed ? ".\\hub.cmd" : "python hub.py";
+  const quote = value => esc("'" + value.replaceAll("'", "''") + "'");
+  dialog("给 Agent 的用法", `<p class="hint">Agent 在 PowerShell 里调用（无需本页打开）。&lt;项目&gt; 可以是 id、名称或路径；加 <code>--json</code> 得到机器可读输出。</p><pre>cd -LiteralPath ${quote(S.cfg.cliDirectory)}
+${cli} find "关键词" --json
+${cli} tag ${quote(pid)} --add 待发布
+${cli} find --tag 待发布 --json
+${cli} status ${quote(pid)}
 
 # 提交到指定分支（不切换工作区；分支不存在会从 HEAD 新建）
-python hub.py commit ${esc(pid)} -b agent/feature-x -m "feat: 说明" [文件...]
+${cli} commit ${quote(pid)} -b agent/feature-x -m "feat: 说明" [文件...]
 
 # 核对远端和分支，用户要求推送时带上本次预演返回的编号
-python hub.py info ${esc(pid)} --json
-python hub.py push ${esc(pid)} -b agent/feature-x --remote origin --dry-run --json
-python hub.py push ${esc(pid)} -b agent/feature-x --remote origin --preview-id &lt;previewId&gt; --json
+${cli} info ${quote(pid)} --json
+$preview = ${cli} push ${quote(pid)} -b agent/feature-x --remote origin --dry-run --json | ConvertFrom-Json
+if ($preview.previewId) { "${esc(location.origin)}/" + $preview.reviewFragment }
+
+# 按原编号查看审核意见或推送回执
+${cli} push-review ${quote(pid)} --preview-id $preview.previewId --json
+
+# 需要人工审核时，把上面的链接交给审核人，由对方在本机页面确认。
+# 用户已授权 Agent 直接推送时，单独执行下一行并去掉 #：
+# ${cli} push ${quote(pid)} -b agent/feature-x --remote origin --preview-id $preview.previewId --json
 
 # 语法/静态检查，有错误时退出码为 1
-python hub.py check ${esc(pid)}
+${cli} check ${quote(pid)}
 
 # 运行项目 N 秒，捕获报错（Traceback / 文件:行），有错误退出码为 1
-python hub.py run ${esc(pid)} --timeout 20
-python hub.py run ${esc(pid)} --cmd "python -m pytest -x -q"
+${cli} run ${quote(pid)} --timeout 20
+${cli} run ${quote(pid)} --cmd "python -m pytest -x -q"
 
 # 分组 & 登记
-python hub.py add D:\\path\\to\\proj --group "Forge 全家桶"
-python hub.py group "Forge 全家桶" forge forge-gui</pre><p class="hint">详细说明见仓库里的 AGENTS.md。</p>`, "");
+${cli} add D:\\path\\to\\proj --group "Forge 全家桶"
+${cli} group "Forge 全家桶" forge forge-gui</pre><p class="hint">详细说明见仓库里的 AGENTS.md。</p>`, "");
 }
 
 /* ------------------------------------------------------------ wiring */
@@ -823,7 +1007,11 @@ $("#btn-scan").onclick = $("#btn-scan2").onclick = scanDialog;
 $("#btn-group").onclick = groupDialog;
 $("#btn-agent").onclick = agentHelp;
 $("#btn-settings").onclick = settingsDialog;
-$$("#tabs button").forEach((b) => (b.onclick = () => switchTab(b.dataset.tab)));
+$$("#tabs button").forEach((b) => (b.onclick = () => {
+  if (b.dataset.tab === "push" && S.tab === "push") return loadPushReview(reviewToken);
+  history.replaceState(null, "", `#${encodeURIComponent(S.pid)}:${b.dataset.tab}`);
+  switchTab(b.dataset.tab);
+}));
 $$("[data-open]").forEach((b) => (b.onclick = guard(() => api(`projects/${S.pid}/open`, { target: b.dataset.open }))));
 $("#btn-file-code").onclick = guard(() => api(`projects/${S.pid}/open`, { target: "vscode", file: S.openFile, line: S.openLine || 1 }));
 $("#btn-preview").onclick = guard(() => api(`projects/${S.pid}/preview`, {}));
@@ -923,12 +1111,14 @@ setInterval(() => { if (S.pid && S.tab === "changes" && document.hasFocus()) ref
 
 // deep links: #<project>[:<tab>[:<file>]]   e.g. #py-tool:source:main.py
 async function openFromHash() {
-  const [pid, tab, ...file] = decodeURIComponent(location.hash.slice(1)).split(":");
+  const hash = location.hash;
+  const [pid, tab, ...file] = decodeURIComponent(hash.slice(1)).split(":");
   if (!pid || !S.reg.projects.some((p) => p.id === pid)) return false;
   if (pid !== S.pid) {
     await selectProject(pid, !!tab);
-    if (pid !== S.pid) return false;
+    if (pid !== S.pid || location.hash !== hash) return false;
   }
+  if (tab === "push") { switchTab(tab, file[0] || null); return true; }
   if (tab && tab !== S.tab) switchTab(tab);
   if (file.length) await openFile(file.join(":"));
   return true;

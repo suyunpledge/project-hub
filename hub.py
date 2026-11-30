@@ -29,7 +29,7 @@ import argparse
 import json
 import sys
 
-from hub import core
+from hub import core, push_review
 
 if sys.stdout:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -116,6 +116,9 @@ def build_parser() -> argparse.ArgumentParser:
     mode = s.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="连接远端预演推送并记录目标状态")
     mode.add_argument("--preview-id", help="按指定的成功预演核对并推送")
+    s = sp.add_parser("push-review", help="查看指定推送预演的变更或回执")
+    s.add_argument("project")
+    s.add_argument("--preview-id", required=True)
     s = sp.add_parser("check", help="静态/语法检查")
     s.add_argument("project")
     s.add_argument("--no-command", action="store_true")
@@ -292,7 +295,9 @@ def main(argv: list[str] | None = None) -> int:
                          else "、".join(r["pushUrls"]))
             out(r, j, f"{action}：{r['branch']} → {r['remote']}/{r['target']}  {r['sha'][:12]}"
                 + status + "\n推送地址：" + addresses
-                + (f"\n预演编号：{r['previewId']}" if r["dryRun"] else ""))
+                + (f"\n预演编号：{r['previewId']}\n在 Hub 服务地址后打开 {r['reviewFragment']}" if r["dryRun"] else ""))
+        elif a.cmd == "push-review":
+            out(push_review.read(core.find_project(a.project), a.preview_id), j)
         elif a.cmd == "check":
             p = core.find_project(a.project)
             r = core.full_check(p, with_command=not a.no_command)

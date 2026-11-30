@@ -143,6 +143,7 @@
       <button data-tab="source" class="active"><svg class="ico"><use href="#i-code"/></svg>源码</button>
       <button data-tab="changes"><svg class="ico"><use href="#i-diff"/></svg>变更 <b id="cnt-changes"></b></button>
       <button data-tab="history"><svg class="ico"><use href="#i-history"/></svg>历史</button>
+      <button data-tab="push"><svg class="ico"><use href="#i-branch"/></svg>推送审核</button>
       <button data-tab="run"><svg class="ico"><use href="#i-play"/></svg>运行 <b id="cnt-run"></b></button>
       <button data-tab="problems"><svg class="ico"><use href="#i-alert"/></svg>问题 <b id="cnt-problems"></b></button>
     </div>
@@ -200,6 +201,13 @@
         </div>
         <div class="pane-right"><div id="hist-detail" class="viewer diff"></div></div>
       </div>
+    </div>
+
+    <div class="tab" id="tab-push" hidden>
+      <div class="pane-tools"><strong>推送审核</strong><span class="spacer"></span>
+        <button id="review-copy" class="ghost small" hidden>复制审核链接</button>
+        <button id="review-refresh" class="ghost small">刷新审核状态</button></div>
+      <div class="review-body" id="review-body" aria-live="polite"></div>
     </div>
 
     <div class="tab" id="tab-run" hidden>

@@ -290,6 +290,18 @@ code, pre { font-family: var(--mono); }
 .tab { flex: 1; min-height: 0; display: flex; flex-direction: column;
   background: rgba(6, 10, 22, .68); backdrop-filter: blur(12px); }
 .tab[hidden] { display: none; }
+.review-body { overflow: auto; padding: 16px clamp(12px, 3vw, 32px); overflow-wrap: anywhere; }
+.review-body h3 { margin: 0 0 4px; }
+.review-body h4 { margin: 12px 0 5px; }
+.review-body section { padding: 12px 0; border-top: 1px solid var(--line); }
+.review-body ul { padding-left: 20px; }
+.review-body pre { white-space: pre-wrap; }
+.review-body details { margin: 6px 0; }
+.review-body summary { color: var(--accent); cursor: pointer; }
+.review-body .diff { max-height: 45vh; overflow: auto; }
+.review-body .diff pre { white-space: pre; }
+.review-notice { white-space: pre-wrap; color: var(--warn); }
+.review-note { white-space: pre-wrap; }
 .split { flex: 1; display: flex; min-height: 0; }
 .pane-left { width: 320px; flex: none; border-right: 1px solid var(--line); display: flex; flex-direction: column;
   min-height: 0; background: rgba(10, 15, 31, .56); }

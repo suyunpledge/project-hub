@@ -10,11 +10,15 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
 
-from hub import core, github, manage, mcp_server, search
+from hub import core, github, manage, mcp_server, search, server
 
 TOKEN = "ghp_" + "a1b2c3d4e5" * 4
 
@@ -248,16 +252,257 @@ class GitHubMcpTests(unittest.TestCase):
         bare = self.root / "remotes" / "plain.git"
         subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
         core.git(p["path"], "remote", "add", "origin", str(bare))
+        superseded = core.push_project(p, None, None, None, True)["previewId"]
         old = core.push_project(p, None, None, None, True)["previewId"]
         with self.assertRaises(core.HubError) as e:
             core.push_project(p, None, None, None, False)
         self.assertEqual(e.exception.details["code"], "preview_id_required")
         with patch.object(core, "PREVIEW_TTL", -1):
+            before = core.load_registry()
+            with patch.object(core, "save_registry", side_effect=AssertionError("archived operation tried to write")):
+                for action in ("confirm-push", "decline-push"):
+                    with self.assertRaises(core.HubError) as conflict:
+                        server.api_post(f"/api/projects/{p['id']}/{action}", {"previewId": superseded})
+                    self.assertEqual(conflict.exception.details["supersededBy"], old)
+            self.assertEqual(core.load_registry(), before)
+            self.assertEqual(server.api_get(f"/api/projects/{p['id']}/push-review", {})["status"], "empty")
+            self.assertEqual(mcp_server._call("hub_push_review", {"project": p["id"], "previewId": old})["status"],
+                             "expired")
             r = core.push_project(p, None, None, None, False)
             self.assertTrue(r["upstreamSet"])
             with self.assertRaises(core.HubError) as e:
                 core.push_project(p, None, None, None, False, old)
             self.assertEqual(e.exception.details.get("reason"), "expired")
+
+    def test_agent_to_human_push_review(self):
+        project = self.make_project("审核")
+        pid, path = project["id"], project["path"]
+        old_sha = core.git(path, "rev-parse", "HEAD").strip()
+        repos = [str(self.root / f"{name}.git") for name in ("mirror", "next")]
+        for repo in repos:
+            core.git(path, "init", "--bare", repo)
+        core.git(path, "remote", "add", "release", repos[0])
+        for repo in repos:
+            core.git(path, "remote", "set-url", "--add", "--push", "release", repo)
+        core.git(path, "push", repos[0], "HEAD:refs/heads/live")
+        core.git(path, "switch", "-c", "topic")
+        Path(path, "extra.txt").write_text("new", encoding="utf-8")
+        core.git(path, "add", ".")
+        core.git(path, "commit", "-qm", "add extra")
+        core.git(path, "switch", "main")
+        Path(path, "untracked").write_text("private draft", encoding="utf-8")
+        args = {"project": "id:" + pid, "dryRun": True, "branch": "topic", "remote": "release", "to": "live"}
+        preview = mcp_server._call("hub_push", args)
+        read = {"project": args["project"], "previewId": preview["previewId"]}
+        review = mcp_server._call("hub_push_review", read)
+        self.assertEqual(review["pushArguments"], {k: v for k, v in {**args, **read}.items() if k != "dryRun"})
+        self.assertTrue(review["reviewFragment"].endswith(":push:" + read["previewId"]))
+        self.assertEqual([c["commitCount"] for c in review["comparisons"]], [1, 2])
+        self.assertEqual([c["fileCount"] for c in review["comparisons"]], [1, 2])
+        self.assertEqual([d["action"] for d in review["destinations"]], ["update", "create"])
+        self.assertEqual(review["comparisons"][0]["files"][0]["path"], "extra.txt")
+        self.assertEqual(review["comparisons"][0]["base"], old_sha)
+        self.assertEqual(review["comparisons"][0]["commits"][0]["subject"], "add extra")
+        endpoint = f"/api/projects/{pid}/confirm-push"
+        second = mcp_server._call("hub_push", args)
+        for token, code in [(None, "preview_id_required"), (preview["previewId"], "preview_stale")]:
+            with self.assertRaises(core.HubError) as err:
+                server.api_post(endpoint, {"previewId": token})
+            self.assertEqual(err.exception.details["code"], code)
+        self.assertEqual(mcp_server._call("hub_push_review", read)["status"], "superseded")
+        self.assertEqual(core.git(repos[0], "rev-parse", "refs/heads/live").strip(), old_sha)
+        got = server.api_post(endpoint, {"previewId": second["previewId"]})
+        for repo in repos:
+            self.assertEqual(core.git(repo, "rev-parse", "refs/heads/live").strip(), got["sha"])
+        receipt = mcp_server._call("hub_push_review", {**read, "previewId": second["previewId"]})
+        self.assertEqual(receipt["status"], "pushed")
+        with self.assertRaises(core.HubError) as err:
+            mcp_server._call("hub_push", second["pushArguments"])
+        self.assertEqual(err.exception.details["code"], "preview_already_pushed")
+
+        third = mcp_server._call("hub_push", args)
+        read["previewId"] = third["previewId"]
+        self.assertEqual([d["action"] for d in mcp_server._call("hub_push_review", read)["destinations"]],
+                         ["skip", "skip"])
+        review_note = "请先补充发布说明"
+        server.api_post(f"/api/projects/{pid}/decline-push", {**read, "reviewNote": review_note})
+        with self.assertRaises(core.HubError) as err:
+            mcp_server._call("hub_push", third["pushArguments"])
+        self.assertEqual(err.exception.details["code"], "preview_declined")
+        self.assertEqual(mcp_server._call("hub_push_review", read)["reviewNote"], review_note)
+
+        # An interrupted push needs its receipt reconciled before anybody can discard it.
+        last = mcp_server._call("hub_push", args)
+        read["previewId"] = last["previewId"]
+        with core.transaction() as reg:
+            reg["pushPreviews"][pid]["attempted"] = True
+        with self.assertRaises(core.HubError) as err:
+            server.api_post(f"/api/projects/{pid}/decline-push", read)
+        self.assertEqual(err.exception.details["code"], "push_outcome_unknown")
+        review = mcp_server._call("hub_push_review", read)
+        self.assertEqual(review["status"], "reconcile")
+        self.assertEqual(review["delivery"]["destinations"], err.exception.details["destinations"])
+        self.assertEqual([d["status"] for d in review["delivery"]["destinations"]], ["unknown", "unknown"])
+
+    def test_declined_repair_after_following_preview_chain(self):
+        project = self.make_project("补推审核")
+        pid, path = project["id"], project["path"]
+        sha = core.git(path, "rev-parse", "HEAD").strip()
+        mirrors = [self.root / f"{name}.git" for name in ("A", "B", "C")]
+        core.git(path, "remote", "add", "release", str(mirrors[0]))
+        for mirror in mirrors:
+            core.git(path, "init", "--bare", str(mirror))
+            core.git(path, "remote", "set-url", "--add", "--push", "release", str(mirror))
+            if mirror != mirrors[2]:
+                core.git(path, "push", str(mirror), "HEAD:refs/heads/live")
+            hook = mirror / "hooks" / "post-receive"
+            hook.write_bytes(b"#!/bin/sh\ncat >> writes\n")
+            hook.chmod(0o700)
+
+        args = {"project": "id:" + pid, "remote": "release", "to": "live", "dryRun": True}
+        def review(token):
+            return mcp_server._call("hub_push_review", {"project": args["project"], "previewId": token})
+
+        first, middle, latest = [mcp_server._call("hub_push", args)["previewId"] for _ in range(3)]
+        self.assertEqual(review(first)["supersededBy"], middle)
+        self.assertEqual(review(middle)["supersededBy"], latest)
+        plan = review(latest)["destinations"]
+        self.assertEqual([r["action"] for r in plan], ["skip", "skip", "create"])
+        note = "请复核 C 的版本。\n工单  <RC-7> & 发布记录"
+        token = {"previewId": latest}
+        endpoint = f"/api/projects/{pid}/"
+        receipt = server.api_post(endpoint + "decline-push", {**token, "reviewNote": note})
+
+        def assert_stale_confirmation():
+            with self.assertRaises(core.HubError) as conflict:
+                server.api_post(endpoint + "confirm-push", token)
+            self.assertEqual(conflict.exception.details, {**receipt, "code": "preview_declined"})
+            self.assertEqual(review(latest), receipt)
+            self.assertEqual(core.git(str(mirrors[2]), "for-each-ref", "refs/heads/live"), "")
+            self.assertTrue(all(not (m / "writes").exists() for m in mirrors))
+
+        assert_stale_confirmation()
+        self.assertEqual(receipt["reviewNote"], note)
+        self.assertEqual(receipt["destinations"], plan)
+        self.assertEqual(receipt["replacesPreviewId"], middle)
+        fresh = mcp_server._call("hub_push", args)
+        self.assertNotEqual(fresh["previewId"], latest)
+        assert_stale_confirmation()
+        # A second reviewer submits a different draft from the old tab after the new dry run.
+        before = core.load_registry()
+        with self.assertRaises(core.HubError) as duplicate:
+            server.api_post(endpoint + "decline-push", {**token, "reviewNote": "第二位审核人的另一条意见"})
+        self.assertEqual(duplicate.exception.details, {**receipt, "code": "preview_declined"})
+        self.assertEqual(core.load_registry(), before)
+        self.assertEqual(review(latest)["reviewNote"], note)
+        pending = review(fresh["previewId"])
+        self.assertEqual((pending["status"], pending["destinations"]), ("pending", plan))
+        self.assertNotIn("reviewNote", pending)
+        self.assertTrue(all(not (m / "writes").exists() for m in mirrors))
+        done = mcp_server._call("hub_push", fresh["pushArguments"])
+        self.assertEqual([r["status"] for r in done["destinations"]], ["at_target", "at_target", "pushed"])
+        self.assertNotIn("reviewNote", done)
+        self.assertEqual(review(latest), receipt)
+        self.assertTrue(all(not (m / "writes").exists() for m in mirrors[:2]))
+        self.assertEqual((mirrors[2] / "writes").read_text().splitlines(),
+                         [f"{'0' * len(sha)} {sha} refs/heads/live"])
+
+    def test_decline_races_formal_push_for_same_preview(self):
+        project = self.make_project("竞态")
+        pid, path = project["id"], project["path"]
+        remote = str(self.root / "race.git")
+        core.git(path, "init", "--bare", remote)
+        core.git(path, "remote", "add", "origin", remote)
+        hook = Path(remote, "hooks", "post-receive")
+        hook.write_bytes(b"#!/bin/sh\ncat >> writes\n")
+        hook.chmod(0o700)
+        writes = Path(remote, "writes")
+        endpoint = f"/api/projects/{pid}"
+        http = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=http.serve_forever, daemon=True).start()
+        self.addCleanup(http.server_close)
+        self.addCleanup(http.shutdown)
+        address = f"http://127.0.0.1:{http.server_port}/api/projects/{quote(pid)}"
+        for winner in ("declined", "pushed"):
+            with self.subTest(winner=winner):
+                preview = core.push_project(project, "main", "origin", winner, True)
+                token = preview["previewId"]
+                read = {"project": "id:" + pid, "previewId": token}
+                body = {"previewId": token, "reviewNote": "先补测试"}
+                reached, contended, release = threading.Event(), threading.Event(), threading.Event()
+                # Pause the winner while holding the project lock but outside a registry transaction.
+                checkpoint = "_pending_preview" if winner == "declined" else "_finish_push"
+                original_checkpoint = getattr(core, checkpoint)
+                original_open = core.push_lock._open_locked
+
+                def hold_winner(*args, **kwargs):
+                    reached.set()
+                    if not release.wait(10):
+                        raise AssertionError("test receipt barrier timed out")
+                    return original_checkpoint(*args, **kwargs)
+
+                def open_lock(lock_path):
+                    try:
+                        return original_open(lock_path)
+                    except OSError:
+                        contended.set()
+                        raise
+
+                def agent():
+                    return mcp_server.handle({"id": 1, "method": "tools/call", "params": {
+                        "name": "hub_push", "arguments": preview["pushArguments"]}})["result"]["structuredContent"]
+
+                def reviewer():
+                    request = Request(address + "/decline-push", data=json.dumps(body).encode(),
+                                      headers={"X-Hub": "1", "Content-Type": "application/json"})
+                    try:
+                        response = urlopen(request, timeout=12)
+                    except HTTPError as error:
+                        response = error
+                    with response:
+                        self.assertEqual(response.status, 200 if winner == "declined" else 409)
+                        return json.load(response)
+
+                with patch.object(core, checkpoint, hold_winner), patch.object(core.push_lock, "_open_locked", open_lock), \
+                        ThreadPoolExecutor(max_workers=2) as pool:
+                    try:
+                        if winner == "declined":
+                            review_result = pool.submit(reviewer)
+                        else:
+                            push_result = pool.submit(agent)
+                        self.assertTrue(reached.wait(10))
+                        if winner == "declined":
+                            push_result = pool.submit(agent)
+                        else:
+                            review_result = pool.submit(reviewer)
+                        self.assertTrue(contended.wait(5), "second action did not contend for the project lock")
+                        during = server.api_get(endpoint + "/push-review", {"previewId": [token], "statusOnly": ["1"]})
+                        self.assertEqual(during["status"], "pending" if winner == "declined" else "reconcile")
+                        self.assertNotIn("comparisons", during)
+                        ref = core.git(remote, "for-each-ref", "--format=%(objectname)", f"refs/heads/{winner}").strip()
+                        self.assertEqual(ref, preview["sha"] if winner == "pushed" else "")
+                    finally:
+                        release.set()
+                    results = push_result.result(), review_result.result()
+                web = server.api_get(endpoint + "/push-review", {"previewId": [token]})
+                self.assertEqual(mcp_server._call("hub_push_review", read), web)
+                self.assertEqual(server.api_get(endpoint + "/push-review", {"previewId": [token], "statusOnly": ["1"]}),
+                                 web)
+                self.assertEqual(web["status"], winner)
+                for result in results:
+                    self.assertEqual({key: result.get(key) for key in web}, web)
+                history = core.load_registry()["pushPreviewHistory"][pid]
+                self.assertEqual([r["status"] for r in history if r["previewId"] == token], [winner])
+                if winner == "declined":
+                    self.assertEqual(results[0]["code"], "preview_declined")
+                    self.assertEqual(web["reviewNote"], body["reviewNote"])
+                    self.assertFalse(writes.exists())
+                    self.assertEqual(core.git(remote, "for-each-ref"), "")
+                else:
+                    self.assertEqual(results[1]["code"], "preview_already_pushed")
+                    self.assertNotIn("reviewNote", web)
+                    self.assertEqual(core.git(remote, "rev-parse", f"refs/heads/{winner}").strip(), web["sha"])
+                    self.assertEqual(len(writes.read_text().splitlines()), 1)
 
 
 if __name__ == "__main__":

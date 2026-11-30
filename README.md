@@ -39,6 +39,7 @@ python hub.py install-shortcuts
 | 历史 | 按分支看提交记录与 diff |
 | 运行 / 问题 | 运行命令、实时输出、解析报错位置；保存即检查 Python/JS/JSON |
 | GitHub | 授权后一键「发布到 GitHub」（新建仓库 + 推送）；设置 Agent 可做的事 |
+| 推送审核 | 按 Agent 提供的预演编号核对分支、各地址的提交和文件差异，确认推送或退回审核意见 |
 
 目录被移动时，项目页会提示「重新定位」；`hub prune` 清理已失效的登记。
 登记文件损坏时自动从备份恢复（坏文件另存为 `hub.corrupt-*.json`）。
@@ -56,13 +57,12 @@ python hub.py install-shortcuts
 在 Agent 中注册 MCP 服务器（GitHub 对话框里可一键复制）：
 
 ```
-claude mcp add project-hub -- python C:\path\to\project-hub\hub.py mcp     # Claude Code
-hub mcp-config                                                              # 打印 Codex / 通用 JSON 配置
+hub mcp-config     # 输出带本机实际路径的 Claude Code 命令、Codex 配置和通用 JSON
 ```
 
 MCP 工具：`hub_search` `hub_grep` `hub_overview` `hub_info` `hub_status` `hub_commit` `hub_check`
-`hub_run` `hub_push` `github_status` `github_create_repo` `github_publish_project`。
-命令行用法见 [AGENTS.md](AGENTS.md)。
+`hub_run` `hub_push` `hub_push_review` `github_status` `github_create_repo` `github_publish_project`。
+安装版可点击「Agent」查看适合当前项目的 PowerShell 命令。首次审核时，让 Agent 把预演返回的 `reviewFragment` 接在当前 Project Hub 地址后，在运行 Hub 的电脑上打开。确认前核对项目、目标分支和每个推送地址。退回意见和各地址的推送结果都可以用原预演编号查询。命令行用法见 [AGENTS.md](AGENTS.md)。
 
 ## 安全
 

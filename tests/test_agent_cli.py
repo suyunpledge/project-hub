@@ -11,8 +11,9 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
+from unittest.mock import patch
 
-from hub import core
+from hub import core, server as hub_server
 
 
 class AgentCliTests(unittest.TestCase):
@@ -354,6 +355,12 @@ class AgentCliTests(unittest.TestCase):
         finally:
             (remote / "resume").touch()
             proc.wait(timeout=8)
+        with patch.multiple(core, DATA_DIR=self.data, REGISTRY_FILE=self.data / "hub.json"):
+            with self.assertRaises(core.HubError) as error:
+                core.decline_preview(self.pid, preview["previewId"], "退回请求")
+            self.assertEqual(error.exception.details["code"], "push_outcome_unknown")
+        read = ("push-review", self.pid, "--preview-id", preview["previewId"])
+        self.assertEqual(self.cli(*read)["status"], "reconcile")
         self.git("-c", "user.name=Tester", "-c", "user.email=t@example.invalid",
                  "commit", "--allow-empty", "-qm", "local work after the lost acknowledgement")
         local_hook = self.repo / ".git" / "hooks" / "pre-push"
@@ -361,6 +368,10 @@ class AgentCliTests(unittest.TestCase):
         local_hook.chmod(0o700)
         recovered = self.cli(*args)
         self.assertTrue(recovered["recovered"])
+        receipt = self.cli(*read)
+        self.assertEqual(receipt["status"], "pushed")
+        self.assertEqual({key: recovered[key] for key in receipt}, receipt)
+        self.assertNotIn("reviewNote", receipt)
         self.assertEqual((recovered["previewId"], recovered["sha"]), (preview["previewId"], preview["sha"]))
         self.assertEqual(self.cli(*args, expected=2)["code"], "preview_already_pushed")
         self.assertFalse((self.repo / "extra-push").exists())
@@ -473,9 +484,10 @@ class AgentCliTests(unittest.TestCase):
                 return [(name, method) for name, method, path, query in server.requests
                         if path.endswith("/git-receive-pack") or query == "service=git-receive-pack"]
 
-            for mode in ("after-offline", "after"):
+            for mode in ("after-offline", "before", "after"):
                 with self.subTest(mode=mode):
                     ref = "refs/heads/" + mode
+                    b_received = mode != "before"
                     self.git("push", "-q", str(previous), sha + ":" + ref)
                     args = ("push", self.pid, "--to", mode)
                     preview = self.cli(*args, "--dry-run")
@@ -485,9 +497,20 @@ class AgentCliTests(unittest.TestCase):
                     server.requests.clear()
                     lost = self.cli(*old, expected=2)
                     self.assertEqual([name for name, method in push_requests() if method == "POST"], ["A.git", "B.git"])
-                    self.assertEqual(self.git("rev-parse", ref, repo=mirrors[1]), sha)
+                    self.assertEqual(self.git("for-each-ref", "--format=%(objectname)", ref, repo=mirrors[1]),
+                                     sha if b_received else "")
                     self.assertEqual(self.git("for-each-ref", ref, repo=mirrors[2]), "")
                     server.requests.clear()
+                    read = ("push-review", self.pid, "--preview-id", preview["previewId"])
+                    delivery = self.cli(*read)["delivery"]
+                    self.assertEqual(delivery["destinations"], lost["destinations"])
+                    self.assertEqual(delivery["code"], lost["code"])
+                    with patch.multiple(core, DATA_DIR=self.data, REGISTRY_FILE=self.data / "hub.json"):
+                        with self.assertRaises(core.HubError) as refusal:
+                            core.decline_preview(self.pid, preview["previewId"], "停止这次推送")
+                    self.assertEqual(refusal.exception.details["destinations"], lost["destinations"])
+                    self.assertEqual(refusal.exception.details["code"], lost["code"])
+                    self.assertEqual(server.requests, [])
                     if mode == "after-offline":
                         offline = self.cli(*old, expected=2)
                         self.assertEqual(offline["code"], "push_outcome_unknown")
@@ -498,31 +521,62 @@ class AgentCliTests(unittest.TestCase):
                     self.assertEqual(checked["code"], "push_partially_applied")
                     self.assertIn(sha[:12], checked["error"])
                     self.assertIn("新编号", checked["hint"])
-                    self.assertEqual(checked["remoteTips"], [sha, sha, sha, None])
+                    self.assertEqual(checked["remoteTips"], [sha, sha, sha if b_received else None, None])
+                    reconciled = self.cli(*read)["delivery"]
+                    self.assertEqual(reconciled["destinations"], checked["destinations"])
                     self.assertEqual([r["status"] for r in checked["destinations"]],
-                                     ["at_target", "at_target", "at_target", "pending"])
+                                     ["at_target", "at_target", "at_target" if b_received else "pending", "pending"])
+                    self.assertEqual(checked["destinations"][3]["lastPushStatus"], "not_attempted")
                     self.assertEqual(push_requests(), [])
                     fresh = self.cli(*args, "--dry-run")
                     self.assertNotEqual(fresh["previewId"], preview["previewId"])
+                    archived = self.cli(*read)
+                    self.assertEqual(archived["status"], "superseded")
+                    self.assertEqual(archived["delivery"], reconciled)
+                    self.assertEqual(archived["supersededBy"], fresh["previewId"])
+                    self.assertEqual(fresh["replacesPreviewId"], preview["previewId"])
                     self.assertEqual(fresh["remoteTips"], checked["remoteTips"])
-                    self.assertEqual(self.cli(*old, expected=2)["reason"], "superseded")
+                    seen = len(server.requests)
+                    review = self.cli("push-review", self.pid, "--preview-id", fresh["previewId"])
+                    self.assertEqual([d["action"] for d in review["destinations"]],
+                                     ["skip", "skip", "skip" if b_received else "create", "create"])
+                    self.assertEqual(len(server.requests), seen)
+                    with patch.multiple(core, DATA_DIR=self.data, REGISTRY_FILE=self.data / "hub.json"):
+                        saved_new = core.load_registry()["pushPreviews"][self.pid]
+                    conflict = self.cli(*old, expected=2)
+                    self.assertEqual(conflict["reason"], "superseded")
+                    self.assertEqual({k: conflict[k] for k in archived}, archived)
+                    with patch.multiple(core, DATA_DIR=self.data, REGISTRY_FILE=self.data / "hub.json"):
+                        with self.assertRaises(core.HubError) as refusal:
+                            core.decline_preview(self.pid, preview["previewId"], "旧页的意见")
+                        self.assertEqual(core.load_registry()["pushPreviews"][self.pid], saved_new)
+                    self.assertEqual({k: refusal.exception.details[k] for k in archived}, archived)
+                    self.assertEqual(review["status"], "pending")
+                    self.assertEqual(self.git("for-each-ref", ref, repo=mirrors[2]), "")
+                    self.assertEqual(len(server.requests), seen)
                     if mode == "after":
                         # If the last outstanding address also loses its reply, that is full delivery.
                         server.modes["C.git"] = "after"
                     done = self.cli(*args, "--preview-id", fresh["previewId"])
                     final_status = "at_target" if mode == "after" else "pushed"
                     self.assertEqual([r["status"] for r in done["destinations"]],
-                                     ["at_target", "at_target", "at_target", final_status])
+                                     ["at_target", "at_target", "at_target" if b_received else "pushed", final_status])
                     self.assertFalse(done["upToDate"])
+                    self.assertEqual(done["replacesPreviewId"], preview["previewId"])
+                    self.assertEqual(self.cli(*read), archived)
+                    new_receipt = self.cli("push-review", self.pid, "--preview-id", fresh["previewId"])
+                    self.assertEqual({k: done[k] for k in new_receipt}, new_receipt)
+                    self.assertNotIn("reviewNote", new_receipt)
                     self.assertEqual(bool(done["destinations"][3].get("verifiedAfterDisconnect")), mode == "after")
                     self.assertEqual(self.cli(*args, "--preview-id", fresh["previewId"], expected=2)["code"],
                                      "preview_already_pushed")
-                    self.assertEqual({name for name, _ in push_requests()}, {"C.git"})
-                    self.assertEqual([name for name, method in push_requests() if method == "POST"], ["C.git"])
+                    remaining = ["C.git"] if b_received else ["B.git", "C.git"]
+                    self.assertEqual({name for name, _ in push_requests()}, set(remaining))
+                    self.assertEqual([name for name, method in push_requests() if method == "POST"], remaining)
                     for mirror in mirrors:
                         records = (mirror / "received").read_text().splitlines()
                         self.assertEqual([row.split()[1] for row in records if row.split()[2] == ref], [sha])
-                    if mode == "after-offline":
+                    if mode != "after":
                         self.assertEqual(lost["code"], "push_outcome_unknown")
                         self.assertEqual([r["status"] for r in lost["destinations"]],
                                          ["at_target", "pushed", "unknown", "not_attempted"])
@@ -533,6 +587,66 @@ class AgentCliTests(unittest.TestCase):
                         self.assertEqual(lost["code"], "push_partially_applied")
                         self.assertEqual([r["status"] for r in lost["destinations"]],
                                          ["at_target", "pushed", "at_target", "not_attempted"])
+
+    def test_two_successive_repair_previews_only_latest_can_push(self):
+        self.git("init", "-qb", "main")
+        identity = ("-c", "user.name=Tester", "-c", "user.email=t@example.invalid")
+        self.git(*identity, "commit", "--allow-empty", "-qm", "base")
+        base = self.git("rev-parse", "HEAD")
+        self.git(*identity, "commit", "--allow-empty", "-qm", "release")
+        sha = self.git("rev-parse", "HEAD")
+        mirrors = [self.root / (name + ".git") for name in ("A", "B", "C")]
+        push = ("push", self.pid, "--to", "release")
+        with self.git_http_server() as remote:
+            for i, mirror in enumerate(mirrors):
+                self.git("init", "--bare", "-q", str(mirror))
+                self.git("config", "http.receivepack", "true", repo=mirror)
+                self.git("push", "-q", str(mirror), (base if i == 2 else sha) + ":refs/heads/release")
+                url = f"http://127.0.0.1:{remote.server_port}/{mirror.name}"
+                if i == 0:
+                    self.git("remote", "add", "origin", url)
+                self.git("remote", "set-url", "--add", "--push", "origin", url)
+
+            def review(token):
+                return self.cli("push-review", self.pid, "--preview-id", token)
+
+            first = self.cli(*push, "--dry-run")["previewId"]
+            middle = self.cli(*push, "--dry-run")["previewId"]
+            plan = review(middle)["destinations"]
+            latest = self.cli(*push, "--dry-run")["previewId"]
+            self.assertEqual(len({first, middle, latest}), 3)
+            seen = list(remote.requests)
+            self.assertEqual([d["action"] for d in plan], ["skip", "skip", "update"])
+            first_receipt, middle_receipt = review(first), review(middle)
+            self.assertEqual(first_receipt["supersededBy"], middle)
+            self.assertEqual(middle_receipt["replacesPreviewId"], first)
+            self.assertEqual(middle_receipt["supersededBy"], latest)
+            self.assertEqual(middle_receipt["destinations"], plan)
+            pending = review(latest)
+            self.assertEqual((pending["replacesPreviewId"], pending["status"], pending["destinations"]),
+                             (middle, "pending", plan))
+            with patch.multiple(core, DATA_DIR=self.data, REGISTRY_FILE=self.data / "hub.json"):
+                before = core.load_registry()
+                for archived in (first_receipt, middle_receipt):
+                    for action in ("confirm-push", "decline-push"):
+                        with self.assertRaises(core.HubError) as error:
+                            hub_server.api_post(f"/api/projects/{self.pid}/{action}",
+                                                {"previewId": archived["previewId"], "reviewNote": "旧页意见"})
+                        self.assertEqual(error.exception.details["reason"], "superseded")
+                        self.assertEqual({k: error.exception.details[k] for k in archived}, archived)
+                self.assertEqual(core.load_registry(), before)
+            self.assertEqual(remote.requests, seen)
+            self.assertEqual(self.git("rev-parse", "refs/heads/release", repo=mirrors[2]), base)
+            done = self.cli(*push, "--preview-id", latest)
+            self.assertEqual([d["status"] for d in done["destinations"]], ["at_target", "at_target", "pushed"])
+            self.assertEqual((review(first), review(middle)), (first_receipt, middle_receipt))
+            self.assertEqual(review(latest)["status"], "pushed")
+            receive = [(repo, method) for repo, method, path, query in remote.requests
+                       if "git-receive-pack" in path + query]
+            self.assertEqual({repo for repo, _ in receive}, {"C.git"})
+            self.assertEqual([repo for repo, method in receive if method == "POST"], ["C.git"])
+            for mirror in mirrors:
+                self.assertEqual(self.git("rev-parse", "refs/heads/release", repo=mirror), sha)
 
     def test_original_id_reports_partial_delivery_without_writing(self):
         self.git("init", "-qb", "main")

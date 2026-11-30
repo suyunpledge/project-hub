@@ -81,6 +81,20 @@ python hub.py push <项目> -b agent/feature-x --remote origin --preview-id <上
 `info` 的 `remoteTargets` 列出每个远端的推送地址。即使两个远端名称都有效，也可据此区分测试库和发布库。
 `--dry-run` 连接远端进行 Git 预演，返回的 `pushUrls`、`target` 和 `sha` 可用于核对。
 `remoteTips` 按推送地址的顺序列出目标分支的提交，`null` 表示分支尚不存在。
+将预演返回的 `reviewFragment` 接到当前 Hub 网页地址末尾，可直接打开该编号的「推送审核」页。
+审核人可查看各地址在预演时的位置、新增提交和文件统计，展开提交看差异，然后确认推送。
+Agent 可用 `python hub.py push-review <项目> --preview-id <编号> --json` 或 MCP 工具 `hub_push_review`
+读取同一份摘要。读取不触发推送。若由 Agent 正式执行，可将预演的 `pushArguments` 原样传给 `hub_push`。
+审核页和 Agent 共用回执，状态为 `pushed` 时已完成。状态为 `superseded` 或 `expired` 时请核对新预演。
+若状态为 `declined`，可从 `reviewNote` 读取审核意见。该编号的正式推送会返回 `preview_declined`。
+退回回执中的 `destinations[].action` 记录该编号原计划跳过或更新的地址（也可能新建分支）。重新预演后，原编号仍可查阅同一条审核意见。
+请先处理审核意见，再向审核人提交新的预演。
+同一编号的正式推送和退回共用项目锁。若退回先完成，Agent 会收到原审核意见及 `preview_declined`。
+若推送先成功，退回会返回 `preview_already_pushed` 和已保存的成功回执，审核页自动显示该编号的最终状态。
+若推送中断且远端结果待核实，退回不会生成回执，请用原编号核对。
+多地址推送中断时，审核页和 `push-review` 的 `delivery.destinations` 保留各地址最近的执行或核对结果。
+退回只读取本地记录。若 B 是否收到仍为 `unknown`，恢复访问后用原编号核实；若已确认部分送达，
+重新预演并检查新编号列出的待推地址。被替代的旧编号仍能查到当时的结果。
 正式推送时传回 `previewId`，可以确保多个 Agent 使用各自核对过的结果。每个项目保留最近一次成功预演，完成推送后消费该编号。
 同一项目的预演和正式推送按顺序执行。项目有待推送的预演时，必须传入自己收到的编号。
 省略编号会得到 `preview_id_required`。项目空闲且没有待执行预演时，仍可直接推送。
@@ -94,7 +108,12 @@ Agent 退出后，仍在执行写入的本地 Git 进程继续持有项目锁，
 - 无法读取目标时返回 `push_outcome_unknown`，恢复读取权限或连接后可用原编号重试。
 - 仅部分地址达到目标时返回 `push_partially_applied`。逐个查看 `destinations` 中的 `url`、`status` 和失败原因 `error`。用原编号核对时，`remoteTips` 与 `pushUrls` 一一对应。出现其他提交时返回 `preview_stale`。
 
-如果另一个 Agent 已经完成新预演，旧编号返回 `preview_stale` 和 `reason=superseded`，需要重新预演。
+如果另一个 Agent 已经完成新预演，确认或退回旧编号都会返回 `preview_stale`、`reason=superseded` 和旧回执。
+旧回执中的 `supersededBy` 是直接替代它的编号，新预演和最终回执中的 `replacesPreviewId` 指向上一份预演。
+连续重新预演时，按这两个字段逐份核对。已替代回执的 `destinations[].action` 保留该编号原来的计划，
+执行或核对过的结果见 `delivery`。历史记录缺少地址计划时，审核页只列出已保存的信息。
+按编号分别读取两份记录。操作旧编号只会返回旧结果。补推时，请单独核对并确认新编号。
+旧版本保存的回执可能缺少关联编号，请向生成新预演的 Agent 核对。
 如果这个编号已经成功推送，重复调用返回退出码 2 和 `preview_already_pushed`，附上原推送的 SHA、远端及分支。Agent 可据此结束本次任务。
 每个项目保存最近 64 个已替代或已成功推送的编号。查不到的编号返回 `preview_stale` 和 `reason=unknown`，需要重新预演。
 本地提交、推送地址或远端目标分支在预演后变化时，CLI 返回退出码 2 和 `code=preview_stale`。

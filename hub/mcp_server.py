@@ -16,10 +16,10 @@ import json
 import sys
 import traceback
 
-from . import core, github, manage, search
+from . import __version__, core, github, manage, push_review, search
 
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
-SERVER = {"name": "project-hub", "title": "Project Hub", "version": "1.1.2"}
+SERVER = {"name": "project-hub", "title": "Project Hub", "version": __version__}
 
 S = {"type": "string"}
 B = {"type": "boolean"}
@@ -64,8 +64,12 @@ TOOLS = [
           ["project"], read_only=True),
     _tool("hub_run", "运行并捕获报错", "运行项目命令最多 timeout 秒，返回输出尾部和解析出的报错位置。",
           {"project": PROJECT, "command": S, "timeout": {"type": "number"}}, ["project"]),
+    _tool("hub_push_review", "核对推送预演", "按编号查看预演或最终回执。多地址推送中断时，"
+          "delivery.destinations 是最近的执行或核对结果，destinations[].action 是原预演计划。",
+          {"project": PROJECT, "previewId": S}, ["project", "previewId"], read_only=True),
     _tool("hub_push", "推送分支",
           "推送本地分支到已配置的远端。先 dryRun=true 预演拿到 previewId，再带 previewId 正式推送。"
+          "把 reviewFragment 附到 Hub 地址供人审核，或用 hub_push_review 核对。正式推送可原样使用 pushArguments。"
           "推送 github.com 远端需要用户已授权「推送」。",
           {"project": PROJECT, "branch": S, "remote": S, "to": S, "dryRun": B, "previewId": S},
           ["project"], destructive=True, open_world=True),
@@ -120,6 +124,10 @@ def _call(name: str, a: dict):
         r = core.run_once(core.find_project(a["project"]), a.get("command"), float(a.get("timeout", 30)))
         r["lines"] = r["lines"][-120:]
         return r
+    if name == "hub_push_review":
+        if not a.get("previewId"):
+            raise core.HubError("请指定要审核的预演编号。", code="preview_id_required")
+        return push_review.read(core.find_project(a["project"]), a["previewId"])
     if name == "hub_push":
         if not a.get("dryRun"):
             _guard_github_push(a["project"])
