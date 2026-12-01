@@ -153,6 +153,9 @@ python hub.py run <项目> --cmd "python -m pytest -x -q" --timeout 120
 运行配置的命令（或 `--cmd`），最多 `--timeout` 秒。服务类程序到时仍在运行且没报错算成功
 （到时会被停止）。会解析 Python Traceback、`file:line:col`、`file(line,col)` 等格式。
 
+`check --json` 的 `commandRan` 表示是否执行了项目检查命令。`ok: null` 表示检查未执行或只完成了一部分，原因见 `note`，CLI 退出码为 2。
+要验证程序能启动，请用 `run`。`state: timeout` 表示观察到时限后停止了进程，服务是否就绪还需检查实际响应。
+
 ## 5. 修改项目配置
 
 ```

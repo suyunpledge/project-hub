@@ -95,13 +95,15 @@ def main(port: int = 8790) -> None:
         open_window(url)
         return
     try:
-        _, url = server.start(port)
+        httpd, url = server.start(port)
     except OSError:  # port taken by something else
-        _, url = server.start(0)
+        httpd, url = server.start(0)
     print(f"Project Hub desktop: {url}", flush=True)
     try:
         open_window(url)
     finally:
+        httpd.shutdown()
+        httpd.server_close()
         server.shutdown()
 
 

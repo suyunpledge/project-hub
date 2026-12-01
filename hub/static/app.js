@@ -160,7 +160,7 @@ function resetViewer() {
   S.openFile = null; S.fileContent = null; S.editing = false;
   $("#editor").hidden = true; $("#viewer").hidden = false;
   $("#viewer").innerHTML = PLACEHOLDER; $("#file-name").textContent = ""; $("#file-icon").innerHTML = "";
-  ["#btn-edit", "#btn-save", "#btn-file-code"].forEach((x) => ($(x).hidden = true));
+  ["#btn-edit", "#btn-save", "#btn-file-code", "#btn-file-preview"].forEach((x) => ($(x).hidden = true));
 }
 
 async function selectProject(pid, keepTab = false) {
@@ -221,6 +221,8 @@ async function refreshProject() {
   $("#hist-ref").innerHTML = refs.map((r) => `<option ${r === gi.branch ? "selected" : ""}>${esc(r)}</option>`).join("");
   $("#branch-list").innerHTML = refs.map((r) => `<option value="${esc(r)}">`).join("");
   if (!$("#run-cmd").dataset.touched || $("#run-cmd").dataset.pid !== S.pid) { $("#run-cmd").value = p.run || ""; $("#run-cmd").dataset.pid = S.pid; delete $("#run-cmd").dataset.touched; }
+  $("#run-suggestions").innerHTML = p.detect.run ? `<option value="${esc(p.detect.run)}"></option>` : "";
+  $("#run-cmd").placeholder = p.detect.run ? `建议：${p.detect.run}` : "填写项目的启动命令，可包含编译步骤";
   if (S.tab === "changes") renderChanges();
 }
 
@@ -251,7 +253,7 @@ function renderStats() {
     : errs ? ["#f87171", "alert", "检查结果", `${errs} 个错误`, warns ? `${warns} 个警告` : ""]
     : run?.failed ? ["#f87171", "alert", "上次运行", `退出码 ${run.code}`, esc(run.command)]
     : warns ? ["#fbbf24", "alert", "检查结果", `${warns} 个警告`, ""]
-    : S.activity?.live?.state === "watching" && !S.activity.watchError ? ["#34d399", "check", "检查结果", "没有问题", "实时检查中"]
+    : S.activity?.live?.state === "watching" && S.activity.live.files > 0 && !S.activity.watchError ? ["#34d399", "check", "检查结果", "未发现问题", "实时检查中"]
     : ["#22d3ee", "pulse", "运行 / 检查", p.run ? "就绪" : "未配置命令", esc(p.run || "在「运行」页填写命令")];
   html += card(...status);
   $("#p-stats").innerHTML = html;
@@ -353,6 +355,7 @@ const openFile = guard(async (path, line = null) => {
   $("#btn-edit").hidden = !!S.fileRef || f.binary || f.tooLarge || f.editable === false;
   $("#btn-save").hidden = true;
   $("#btn-file-code").hidden = !!S.fileRef;
+  $("#btn-file-preview").hidden = !!ref || !/\.html?$/i.test(path) || f.binary;
   const v = $("#viewer");
   if (f.binary) { v.innerHTML = `<div class="note">二进制文件（${f.size} 字节）</div>`; return; }
   if (f.tooLarge) { v.innerHTML = `<div class="note">文件过大（${(f.size / 1048576).toFixed(1)} MB），请在 VS Code 中打开</div>`; return; }
@@ -687,6 +690,11 @@ const fullChecks = new Map();
 const pendingRuns = new Map();
 const pendingWatch = new Set();
 
+function runState(r) {
+  if (r.state === "failed") return r.code === 0 ? "结束时有错误 · 退出码 0" : `运行失败 · 退出码 ${r.code}`;
+  return { running: "运行中", stopped: "已手动停止", completed: "正常结束", timeout: "达到观察时限，已停止" }[r.state];
+}
+
 function resetActivity() {
   S.activity = { runId: null, next: 0, live: null };
   for (const id of ["console", "run-problems", "run-state", "check-state", "cnt-run", "cnt-problems"]) {
@@ -695,7 +703,7 @@ function resetActivity() {
   delete $("#console").dataset.ended;
   $("#btn-run span").textContent = "运行";
   $("#btn-stop").disabled = true;
-  $("#btn-run").disabled = pendingRuns.has(S.pid);
+  $("#btn-run").disabled = true;
   $("#run-state").textContent = pendingRuns.get(S.pid) || "";
   $("#watch-toggle").checked = false;
   $("#watch-toggle").disabled = pendingWatch.has(S.pid);
@@ -712,7 +720,7 @@ async function pollRun() {
   } catch {
     if (view === S.activity && token === view.runPoll) {
       $("#run-state").textContent = "运行状态暂不可用，正在重试";
-      $("#btn-stop").disabled = true;
+      $("#btn-stop").disabled = $("#btn-run").disabled = true;
     }
     return;
   } finally {
@@ -728,10 +736,11 @@ async function pollRun() {
   }
   if (r.from > view.next) con.append(h("div", { className: "sys", textContent: `— 较早的 ${r.from - view.next} 行已超出日志缓存 —` }));
   const frag = document.createDocumentFragment();
-  for (const ln of r.lines) frag.append(h("div", { className: ln.err ? "e" : "", textContent: ln.t || " " }));
+  for (const ln of r.lines.slice(-5000)) frag.append(h("div", { className: ln.err ? "e" : "", textContent: ln.t || " " }));
   con.append(frag);
   while (con.childElementCount > 5000) con.firstChild.remove();
   view.next = r.next;
+  $("#btn-run").disabled = false;
   $("#btn-stop").disabled = !r.running;
   $("#btn-run span").textContent = r.running ? "重新运行" : "运行";
   const errs = r.problems.filter((p) => p.severity === "error").length;
@@ -739,15 +748,15 @@ async function pollRun() {
   $("#cnt-run").classList.toggle("err", !r.running && errs > 0);
   $("#cnt-run").classList.toggle("live", r.running);
   const project = S.reg.projects.find((p) => p.id === pid);
-  const failed = !r.running && !r.stopped && !!r.code;
+  const failed = r.state === "failed";
   const refreshStats = view.run?.failed !== failed || view.run?.command !== r.command || view.run?.code !== r.code;
   view.run = { failed, command: r.command, code: r.code };
   if (project && project.running !== r.running) { project.running = r.running; renderStats(); renderSidebar(); }
   else if (refreshStats) renderStats();
   if (r.id) {
     const dur = ((r.ended || Date.now() / 1000) - r.started).toFixed(1);
-    const state = r.running ? "运行中" : r.stopped ? "已手动停止" : r.code === 0 ? "正常结束" : `运行失败 · 退出码 ${r.code}`;
-    const color = r.running ? "run" : r.stopped ? "stopped" : r.code === 0 ? "ok" : "fail";
+    const state = runState(r);
+    const color = r.running ? "run" : r.stopped ? "stopped" : failed ? "fail" : "ok";
     $("#run-state").innerHTML = `<span class="state-pill ${color}">${state} · ${dur}s</span>`;
     if (!r.running && con.dataset.ended !== r.id) {
       con.dataset.ended = r.id;
@@ -755,28 +764,35 @@ async function pollRun() {
     }
   } else $("#run-state").textContent = "尚未运行";
   if (atBottom) con.scrollTop = con.scrollHeight;
-  renderProblemList($("#run-problems"), r.problems, true);
+  if (view.problemRun !== r.id || JSON.stringify(r.problems) !== JSON.stringify(view.runProblems)) {
+    view.problemRun = r.id;
+    view.runProblems = r.problems;
+    renderProblemList($("#run-problems"), r.problems, true);
+    renderChecks();
+  }
 }
 
 const changeRun = guard(async (action) => {
   const view = S.activity, project = S.proj;
-  if (!project || pendingRuns.has(project.id)) return;
+  if (!project || pendingRuns.has(project.id) || (action === "run" && $("#btn-run").disabled)) return;
   const command = $("#run-cmd").value.trim();
-  if (action === "run" && !command) return toast("先填写运行命令", true);
+  if (action === "run" && !command) { $("#run-cmd").focus(); return toast("请选择或填写运行命令", true); }
   if (action === "stop" && !view.runId) return;
   view.runPoll = null;
   $("#btn-run").disabled = $("#btn-stop").disabled = true;
   $("#run-state").textContent = action === "stop" ? "正在停止…" : view.runId ? "正在启动新任务…" : "正在启动…";
   pendingRuns.set(project.id, $("#run-state").textContent);
   try {
-    if (action === "run" && command !== project.run && confirm(`把「${command}」保存为该项目的默认运行命令？`)) {
+    const save = action === "run" && command !== project.run && confirm(`把「${command}」保存为该项目的默认运行命令？`);
+    const result = await api(`projects/${project.id}/${action}`, action === "stop" ? { id: view.runId } : { command, previousId: view.runId });
+    if (result.ok === false) throw new Error(result.message);
+    if (save) {
       await api(`projects/${project.id}/update`, { run: command }); project.run = command;
     }
-    await api(`projects/${project.id}/${action}`, action === "stop" ? { id: view.runId } : { command });
   } catch (e) { toast(`${project.name}：${e.message}`, true); }
   finally {
     pendingRuns.delete(project.id);
-    if (project.id === S.pid) { $("#btn-run").disabled = false; await pollRun(); }
+    if (project.id === S.pid) await pollRun();
   }
 });
 
@@ -811,12 +827,13 @@ function renderChecks() {
   else if (state === "starting" || state === "checking") status = "正在检查文件…";
   else if (state?.startsWith("error:")) status = "实时检查失败：" + state.slice(6);
   $("#check-state").textContent = status;
-  $("#full-state").textContent = full?.busy ? "正在完整检查…" : full?.error || (result ? `上次完整检查：${result.files} 个文件，${result.seconds}s` : "");
+  $("#full-state").textContent = full?.busy ? "正在完整检查…" : full?.error || (result ?
+    [`内置检查 ${result.files} 个文件`, result.commandRan ? "已执行项目检查命令" : "", result.note, `${result.seconds}s`].filter(Boolean).join(" · ") : "");
   $("#btn-check").disabled = !!full?.busy;
   $("#check-output").hidden = !result?.output;
   $("#check-output").textContent = result?.output || "";
   const probs = state && state !== "off" ? [...live.problems, ...(result?.problems || []).filter(p => p.source === "check")] : result?.problems || [];
-  setProblems(probs);
+  setProblems([...probs, ...(S.activity.runProblems || [])]);
 }
 
 function setProblems(probs) {
@@ -839,9 +856,11 @@ function renderProblemList(el, probs, compact) {
   if (!probs.length) {
     const live = S.activity.live, full = fullChecks.get(S.pid);
     const checked = !full?.busy && !full?.error && !S.activity.watchError &&
-      (live?.state === "watching" || (live?.state === "off" && full?.result));
+      ((live?.state === "watching" && live.files > 0) || (full?.result?.ok === true && (live?.state === "off" || full.result.commandRan)));
     const hint = checked ? "" : full?.busy || ["starting", "checking"].includes(live?.state) ? "检查中…" :
-      S.activity.watchError || full?.error || live?.state?.startsWith("error:") ? "检查结果暂不可用" : "打开「实时检查」或点「完整检查」";
+      S.activity.watchError || full?.error || live?.state?.startsWith("error:") ? "检查结果暂不可用" :
+      live?.state === "watching" && !live.files ? "当前没有已通过内置检查的文件，可配置项目检查命令。" :
+      full?.result?.ok === null ? "尚无检查结论" : "打开「实时检查」或点「完整检查」";
     el.innerHTML = compact ? "" : `<div class="ok-msg">${checked ? ico("check") + "<b>没有发现问题</b>" : ""}<span class="hint">${hint}</span></div>`;
     return;
   }
@@ -1015,6 +1034,7 @@ $$("#tabs button").forEach((b) => (b.onclick = () => {
 $$("[data-open]").forEach((b) => (b.onclick = guard(() => api(`projects/${S.pid}/open`, { target: b.dataset.open }))));
 $("#btn-file-code").onclick = guard(() => api(`projects/${S.pid}/open`, { target: "vscode", file: S.openFile, line: S.openLine || 1 }));
 $("#btn-preview").onclick = guard(() => api(`projects/${S.pid}/preview`, {}));
+$("#btn-file-preview").onclick = guard(() => api(`projects/${S.pid}/preview`, { file: S.openFile }));
 $("#src-filter").oninput = renderTree;
 $("#src-ref").onchange = guard(async (e) => {
   if (!canLeaveFile()) { e.target.value = S.fileRef; return; }
@@ -1025,6 +1045,7 @@ $("#btn-edit").onclick = () => {
   $("#editor").value = S.fileContent; S.editStart = $("#editor").value;
   $("#editor").hidden = false; $("#viewer").hidden = true;
   $("#btn-edit").hidden = true; $("#btn-save").hidden = false; $("#editor").focus();
+  $("#btn-file-preview").hidden = true;
 };
 $("#btn-save").onclick = guard(async () => {
   if (!S.editing || S.fileRef || !S.openFile || S.saving) return;

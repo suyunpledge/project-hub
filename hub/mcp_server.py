@@ -117,9 +117,7 @@ def _call(name: str, a: dict):
         return core.commit_to_branch(p["path"], a.get("branch", ""), a["message"], a.get("files") or None,
                                      a.get("base"), a.get("author"))
     if name == "hub_check":
-        r = core.full_check(core.find_project(a["project"]), with_command=a.get("runCommand", True))
-        r["ok"] = not any(x["severity"] == "error" for x in r["problems"])
-        return r
+        return core.full_check(core.find_project(a["project"]), with_command=a.get("runCommand", True))
     if name == "hub_run":
         r = core.run_once(core.find_project(a["project"]), a.get("command"), float(a.get("timeout", 30)))
         r["lines"] = r["lines"][-120:]

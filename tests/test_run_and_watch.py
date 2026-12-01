@@ -1,9 +1,11 @@
+import socket
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.request import urlopen
 
 from hub import core, server
 
@@ -39,7 +41,9 @@ class RunAndWatchTests(unittest.TestCase):
                 self.assertNotEqual(second_id, first_id)
                 self.assertTrue(first.finished.is_set())
                 self.assertTrue(first.output()["stopped"])
-                server.api_post(endpoint + "stop", {"id": first_id})
+                with self.assertRaisesRegex(core.HubError, "已启动新的运行"):
+                    server.api_post(endpoint + "run", {"previousId": first_id})
+                self.assertFalse(server.api_post(endpoint + "stop", {"id": first_id})["ok"])
                 def read_new():
                     return server.api_get(endpoint + "run", {"id": [first_id], "from": ["999"]})
                 second = self.wait_for(read_new, lambda r: bool(r["lines"]))
@@ -84,6 +88,61 @@ class RunAndWatchTests(unittest.TestCase):
         result = core.run_once(self.project)
         self.assertFalse(result["ok"])
         self.assertIn("9", result["problems"][0]["message"])
+
+    def test_msbuild_warnings_and_log_limits(self):
+        self.script("print('1>src/main.cs(4): Warning CS1000: example')\n"
+                    "print('a' * 300000)\nprint('last')\n")
+        result = core.run_once(self.project)
+        self.assertEqual(result["state"], "completed")
+        self.assertEqual(result["next"], 3)
+        self.assertIn("已截断", result["lines"][1]["t"])
+        self.assertEqual(result["lines"][-1]["t"], "last")
+        p = result["problems"][0]
+        self.assertEqual((p["file"], p["line"], p["severity"]), ("src/main.cs", 4, "warning"))
+        self.script("print('main.cs(3,7): error CS1000: example')")
+        result = core.run_once(self.project)
+        self.assertEqual((result["state"], result["code"], result["ok"]), ("failed", 0, False))
+
+    def test_node_file_url_points_to_source_and_check_timeout_is_an_error(self):
+        source = self.path / "module #1.mjs"
+        diagnostics = core.parse_problems(source.as_uri() + ":4\nError: missing value", str(self.path.resolve()))
+        self.assertEqual([(p["file"], p["line"]) for p in diagnostics], [(source.name, 4)])
+        self.script("import time\ntime.sleep(30)")
+        code, _, problems = core.run_check_command({**self.project, "check": self.project["run"]}, timeout=0.15)
+        self.assertNotEqual(code, 0)
+        self.assertIn("已停止", problems[-1]["message"])
+
+    def test_busy_preview_port_preserves_hub_url_and_closes_both_listeners(self):
+        with socket.socket() as occupied:
+            for _ in range(64):
+                with socket.socket() as primary:
+                    primary.bind(("127.0.0.1", 0))
+                    port = primary.getsockname()[1]
+                    if port == 65535:
+                        continue
+                    try:
+                        occupied.bind(("127.0.0.1", port + 1))
+                    except OSError:
+                        continue
+                    break
+            else:
+                self.fail("无法分配相邻测试端口")
+            occupied.listen()
+            busy = occupied.getsockname()[1]
+            httpd, url = server.start(busy - 1)
+            preview = server.PREVIEW_PORT
+            try:
+                self.assertEqual(httpd.server_address[1], busy - 1)
+                self.assertNotEqual(preview, busy)
+                with urlopen(url + "api/config", timeout=3) as response:
+                    self.assertEqual(response.status, 200)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+            for port in (busy - 1, preview):
+                with socket.socket() as client:
+                    client.settimeout(1)
+                    self.assertNotEqual(client.connect_ex(("127.0.0.1", port)), 0)
 
     def test_empty_first_scan_then_error_and_recovery(self):
         watcher = core.Watcher(self.project)

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -19,6 +20,8 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 from . import push_lock, push_preview
 
@@ -441,17 +444,36 @@ def detect(path: str) -> dict:
                     break
     if (p / "build.gradle").exists() or (p / "build.gradle.kts").exists():
         kinds.append("gradle")
-        if not check:
-            check = "gradlew.bat compileDebugKotlin" if WIN else "./gradlew compileDebugKotlin"
+        wrapper = "gradlew.bat" if WIN else "gradlew"
+        gradle = (wrapper if WIN else "./gradlew") if (p / wrapper).is_file() else "gradle"
+        check = check or f"{gradle} check"
+    elif (p / "Main.java").is_file() and not (p / "pom.xml").exists():
+        kinds.append("java")
+        run = run or "java Main.java"
     if (p / "Cargo.toml").exists():
         kinds.append("rust")
         run, check = run or "cargo run", check or "cargo check"
     if (p / "go.mod").exists():
         kinds.append("go")
         run, check = run or "go run .", check or "go vet ./..."
-    if (p / "index.html").exists():
+    if not check and not any((p / f).exists() for f in ("CMakeLists.txt", "Makefile", "meson.build")):
+        for entry, compiler, kind in (("main.c", "gcc", "c"), ("main.cpp", "g++", "cpp")):
+            if (p / entry).is_file():
+                kinds.append(kind)
+                check = f"{compiler} -fsyntax-only {entry}"
+                break
+    pages = sorted(f.name for f in p.glob("*") if f.suffix.lower() in (".html", ".htm") and f.is_file())
+    page_names = {f.lower(): f for f in pages}
+    preview = page_names.get("index.html") or page_names.get("index.htm") or (pages[0] if len(pages) == 1 else "")
+    if not run and not pages:
+        for name in ("main.js", "index.js", "server.js", "main.mjs", "index.mjs", "main.cjs", "index.cjs"):
+            if (p / name).is_file():
+                if "node" not in kinds:
+                    kinds.append("node")
+                run = f"node {name}"
+                break
+    if pages:
         kinds.append("web")
-        preview = "index.html"
     if (p / ".git").exists():
         kinds.append("git")
     return {"kinds": kinds, "run": run, "check": check, "preview": preview}
@@ -1307,16 +1329,26 @@ def read_file(path: str, rel: str, ref: str | None = None) -> dict:
             return {"path": rel, "binary": False, "tooLarge": True, "size": size, "content": ""}
         with open(full, "rb") as fh:
             data = fh.read()
-    if b"\0" in data[:8000]:
-        return {"path": rel, "binary": True, "size": len(data), "content": ""}
     encoding = _source_encoding(data)
+    if b"\0" in data[:8000] and encoding not in ("utf-16-le", "utf-16-be"):
+        return {"path": rel, "binary": True, "size": len(data), "content": ""}
     text = data.decode(encoding or "utf-8", errors="replace")
+    if encoding in ("utf-16-le", "utf-16-be"):
+        text = text[1:]  # the endian-specific decoder preserves the BOM
     newlines = set(re.findall(r"\r\n|\r|\n", text))
     return {"path": rel, "binary": False, "size": len(data), "content": text,
             "version": hashlib.sha256(data).hexdigest(), "editable": bool(encoding) and len(newlines) <= 1}
 
 
 def _source_encoding(data: bytes) -> str | None:
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        enc = "utf-16-le" if data.startswith(b"\xff\xfe") else "utf-16-be"
+        try:
+            return enc if "\0" not in data.decode(enc) else None
+        except UnicodeDecodeError:
+            return None
+    if b"\0" in data[:8000]:
+        return None
     for enc in ("utf-8-sig" if data.startswith(b"\xef\xbb\xbf") else "utf-8", "gbk"):
         try:
             data.decode(enc)
@@ -1339,11 +1371,13 @@ def write_file(path: str, rel: str, content: str, version: str | None = None) ->
             if hashlib.sha256(original).hexdigest() != version:
                 raise HubError("磁盘文件已更改。请先复制编辑内容，再重新打开文件核对。")
             encoding = _source_encoding(original)
-            endings = set(re.findall(rb"\r\n|\r|\n", original))
+            endings = set(re.findall(r"\r\n|\r|\n", original.decode(encoding))) if encoding else set()
             if not encoding or len(endings) > 1:
                 raise HubError("此文件请在外部编辑器中保存")
             if endings:
-                content = re.sub(r"\r\n|\r|\n", endings.pop().decode("ascii"), content)
+                content = re.sub(r"\r\n|\r|\n", endings.pop(), content)
+            if encoding in ("utf-16-le", "utf-16-be"):
+                content = "\ufeff" + content
         try:
             data = content.encode(encoding)
         except UnicodeEncodeError as e:
@@ -1384,11 +1418,11 @@ def open_in(path: str, target: str, file: str | None = None, line: int | None = 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 PROBLEM_PATTERNS = [
     # Python traceback frame:  File "x.py", line 3, in <module>
-    re.compile(r'File "(?P<file>[^"]+)", line (?P<line>\d+)'),
+    re.compile(r'File "(?P<file>[^"]+)", line (?P<line>\d{1,9})'),
     # tsc / msbuild:  src/a.ts(3,5): error TS2322: ...
-    re.compile(r"^(?P<file>(?:[A-Za-z]:)?[^:()]+?\.\w+)\((?P<line>\d+),(?P<col>\d+)\):\s*(?P<sev>error|warning)\s*(?P<msg>.*)$"),
+    re.compile(r"^(?:\d{1,9}>)?(?P<file>.+?\.\w+)\((?P<line>\d{1,9})(?:,(?P<col>\d{1,9}))?\):\s*(?P<sev>error|warning)\s*(?P<msg>.*)$", re.I),
     # gcc / eslint-unix / kotlinc / ruff:  file:line:col: message
-    re.compile(r"^(?:e: |w: )?(?P<file>(?:[A-Za-z]:)?[^:]+?\.\w+):(?P<line>\d+):(?:(?P<col>\d+):?)?\s*(?P<msg>.+)$"),
+    re.compile(r"^(?:e: |w: )?(?P<file>(?:[A-Za-z]:)?[^:]+?\.\w+):(?P<line>\d{1,9}):(?:(?P<col>\d{1,9}):?)?\s*(?P<msg>.+)$"),
 ]
 ERROR_HINT = re.compile(r"(error|exception|traceback|failed|fatal|错误|ERR!|cannot find|not found|undefined)", re.I)
 CLEAN_SUMMARY = re.compile(r"\b(?:0|no)\s+(?:errors?|exceptions?|failures?|failed)\b", re.I)
@@ -1403,6 +1437,21 @@ class _LogDiagnostics:
 
     def feed(self, line: str) -> None:
         s = line.strip()
+        if s.startswith("Traceback (most recent call last)"):
+            self.frame = None
+            return
+        js = re.fullmatch(r"(.+\.(?:mjs|cjs|js)):(\d{1,9})", s, re.I)
+        if js:
+            path = js[1]
+            if path.startswith("file://"):
+                try:
+                    url = urlsplit(path)
+                    path = url2pathname(url.path) if url.netloc in ("", "localhost") else ""
+                except (ValueError, OSError):
+                    path = ""
+            file = _rel(path, self.root) if path else None
+            self.frame = (file, int(js[2])) if file else None
+            return
         for pat in PROBLEM_PATTERNS:
             m = pat.search(s)
             if not m:
@@ -1415,7 +1464,9 @@ class _LogDiagnostics:
                 self.frame = (file, int(gd["line"]))
                 return
             msg = gd["msg"].strip()
-            sev = gd.get("sev") or ("warning" if s.startswith("w: ") or re.match(r"warn", msg, re.I) else "error")
+            if re.match(r"(?:note|info|help|remark)\s*:", msg, re.I):
+                return
+            sev = (gd.get("sev") or ("warning" if s.startswith("w: ") or re.match(r"warn", msg, re.I) else "error")).lower()
             row, col = int(gd["line"]), int(gd.get("col") or 1)
             break
         else:
@@ -1444,10 +1495,13 @@ def _rel(file: str, root: str) -> str | None:
     if os.path.isabs(file):
         try:
             rel = os.path.relpath(file, root).replace("\\", "/")
+            if WIN and rel.startswith("../") and ("~" in file or "~" in root) and not f.startswith("//"):
+                rel = os.path.relpath(os.path.realpath(file), os.path.realpath(root)).replace("\\", "/")
         except ValueError:
             return None
-        return None if rel.startswith("..") else rel
-    return f[2:] if f.startswith("./") else f
+        f = rel
+    f = os.path.normpath(f).replace("\\", "/")
+    return None if f == ".." or f.startswith("../") else f
 
 
 def _dedupe(probs: list[dict]) -> list[dict]:
@@ -1463,9 +1517,12 @@ def _dedupe(probs: list[dict]) -> list[dict]:
 CHECKABLE = {".py", ".pyw", ".js", ".mjs", ".cjs", ".json"}
 
 
-def check_files(root: str, files: list[str], stop: threading.Event | None = None) -> list[dict]:
+def check_files(root: str, files: list[str], stop: threading.Event | None = None,
+                *, skipped: dict[str, str] | None = None) -> list[dict]:
     """Fast built-in syntax checks: Python (ruff if installed, else compile), JS (node --check), JSON."""
     probs: list[dict] = []
+    if skipped is None:
+        skipped = {}
     py = [f for f in files if Path(f).suffix in (".py", ".pyw")]
     js = [f for f in files if Path(f).suffix in (".js", ".mjs", ".cjs")]
     js_files = [f for f in files if Path(f).suffix == ".json"]
@@ -1508,22 +1565,26 @@ def check_files(root: str, files: list[str], stop: threading.Event | None = None
                 msg = next((ln.strip() for ln in err.splitlines() if "Error" in ln), err.strip()[:200])
                 probs.append({"file": f, "line": int(m[1]) if m else 1, "col": 1,
                               "severity": "error", "message": msg, "source": "node"})
+    else:
+        skipped.update((f, "未找到 Node.js") for f in js)
     for f in js_files:
         if stop and stop.is_set():
             return probs
         full = os.path.join(root, f)
         try:
             if os.path.getsize(full) > MAX_READ:
+                skipped[f] = "超过内置检查大小限制"
                 continue
-            json.loads(Path(full).read_text("utf-8-sig"))
+            json.loads(Path(full).read_bytes())
         except ValueError as e:
             if f.endswith(("tsconfig.json", "jsconfig.json")) or "/.vscode/" in f"/{f}":
+                skipped[f] = "请用项目工具检查 JSONC"
                 continue  # JSONC allowed
             probs.append({"file": f, "line": getattr(e, "lineno", 1), "col": getattr(e, "colno", 1),
                           "severity": "error", "message": f"JSON: {getattr(e, 'msg', e)}",
                           "source": "json"})
-        except OSError:
-            pass
+        except OSError as exc:
+            skipped[f] = str(exc)
     return probs
 
 
@@ -1536,8 +1597,9 @@ def _compile_py(root: str, files: list[str]) -> list[dict]:
         except SyntaxError as e:
             out.append({"file": f, "line": e.lineno or 1, "col": e.offset or 1, "severity": "error",
                         "message": f"{type(e).__name__}: {e.msg}", "source": "python"})
-        except (OSError, ValueError):
-            pass
+        except (OSError, ValueError) as exc:
+            out.append({"file": f, "line": 1, "col": 1, "severity": "error",
+                        "message": str(exc), "source": "python"})
     return out
 
 
@@ -1549,29 +1611,39 @@ def _chunks(seq: list, n: int):
 def run_check_command(proj: dict, timeout: int = 300) -> tuple[int, str, list[dict]]:
     if not proj.get("check"):
         return 0, "", []
-    r = subprocess.run(proj["check"], shell=True, cwd=proj["path"], capture_output=True,
-                       timeout=timeout, env=_child_env(), creationflags=NO_WINDOW)
-    out = ANSI.sub("", (r.stdout + r.stderr).decode("utf-8", "replace"))
-    probs = parse_problems(out, proj["path"])
-    for p in probs:
-        p["source"] = "check"
-    if r.returncode and not any(p["severity"] == "error" for p in probs):
+    result = run_once(proj, proj["check"], timeout)
+    out = "\n".join(line["t"] for line in result["lines"])
+    probs = [{**p, "source": "check"} for p in result["problems"]]
+    if result["alive"]:
         probs.append({"file": "", "line": 0, "col": 0, "severity": "error",
-                      "message": f"检查命令退出码 {r.returncode}：{out.strip().splitlines()[-1] if out.strip() else ''}",
-                      "source": "check"})
-    return r.returncode, out, probs
+                      "message": f"检查超过 {timeout} 秒，已停止，未取得完成结果", "source": "check"})
+        return 1, out, probs
+    return result["code"], out, probs
 
 
 def full_check(proj: dict, with_command: bool = True) -> dict:
     files = [f for f in list_files(proj["path"]) if Path(f).suffix in CHECKABLE]
     t0 = time.time()
-    probs = check_files(proj["path"], files)
+    skipped = {}
+    probs = check_files(proj["path"], files, skipped=skipped)
     output = ""
     if with_command and proj.get("check"):
         _, output, cmd_probs = run_check_command(proj)
         probs += cmd_probs
-    return {"problems": _dedupe(probs), "files": len(files), "seconds": round(time.time() - t0, 2),
-            "output": output[-20000:]}
+    checked = len(files) - len(skipped)
+    ran_check = bool(with_command and proj.get("check"))
+    ok = None
+    if any(p["severity"] == "error" for p in probs):
+        ok = False
+    elif ran_check or (checked and not skipped):
+        ok = True
+    note = ""
+    if ok is None:
+        note = "仅完成了部分检查。" if checked else "本次未能执行检查，请设置项目的编译或检查命令。"
+    if skipped:
+        note += f" 已跳过 {len(skipped)} 个文件：" + "、".join(dict.fromkeys(skipped.values()))
+    return {"problems": _dedupe(probs), "files": checked, "seconds": round(time.time() - t0, 2),
+            "output": output[-20000:], "ok": ok, "note": note.strip(), "commandRan": ran_check}
 
 
 def _child_env() -> dict:
@@ -1587,6 +1659,7 @@ class Watcher:
     def __init__(self, proj: dict):
         self.proj = proj
         self.problems: dict[str, list[dict]] = {}
+        self.checked_files: set[str] = set()
         self.version = 0
         self.last_run = 0.0
         self.state = "starting"
@@ -1602,8 +1675,9 @@ class Watcher:
         with self._lock:
             flat = [p for ps in self.problems.values() for p in ps]
             version, state, checked_at = self.version, self.state, self.last_run
+            count = len(self.checked_files)
         flat.sort(key=lambda p: (p["severity"] != "error", p["file"], p["line"]))
-        return {"version": version, "state": state, "problems": flat, "checkedAt": checked_at}
+        return {"version": version, "state": state, "problems": flat, "checkedAt": checked_at, "files": count}
 
     def _scan(self) -> dict[str, float]:
         if not os.path.isdir(self.proj["path"]):
@@ -1617,8 +1691,10 @@ class Watcher:
                     pass
         return res
 
-    def _apply(self, files: list[str], probs: list[dict], removed: list[str]) -> None:
+    def _apply(self, files: list[str], probs: list[dict], removed: list[str], skipped: dict) -> None:
         with self._lock:
+            self.checked_files.update(files)
+            self.checked_files.difference_update(removed, skipped)
             for f in files + removed:
                 self.problems.pop(f, None)
             for p in probs:
@@ -1639,7 +1715,9 @@ class Watcher:
                     if changed or removed or not self.last_run:
                         with self._lock:
                             self.state = "checking"
-                        self._apply(changed, check_files(self.proj["path"], changed, self._stop), removed)
+                        skipped = {}
+                        probs = check_files(self.proj["path"], changed, self._stop, skipped=skipped)
+                        self._apply(changed, probs, removed, skipped)
                         self._mtimes = mt
                     else:
                         with self._lock:
@@ -1656,11 +1734,12 @@ class Run:
     """A long-running command with captured output (stdout+stderr merged)."""
 
     def __init__(self, proj: dict, command: str):
-        self.id = uuid.uuid4().hex[:8]
+        self.id = uuid.uuid4().hex
         self.proj_id = proj["id"]
         self.root = proj["path"]
         self.command = command
         self.lines: list[dict] = []
+        self.log_chars = 0
         self.first_line = 0
         self.diagnostics = _LogDiagnostics(self.root)
         self.stopped = False
@@ -1669,9 +1748,12 @@ class Run:
         self.ended: float | None = None
         self.code: int | None = None
         self._lock = threading.Lock()
-        self.proc = subprocess.Popen(command, shell=True, cwd=self.root, stdout=subprocess.PIPE,
-                                     stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                     env=_child_env(), creationflags=NO_WINDOW, start_new_session=not WIN)
+        try:
+            self.proc = subprocess.Popen(command, shell=True, cwd=self.root, stdout=subprocess.PIPE,
+                                         stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                         env=_child_env(), creationflags=NO_WINDOW, start_new_session=not WIN)
+        except OSError as exc:
+            raise HubError(f"无法在项目目录 {self.root} 启动命令：{exc}") from exc
         self._eof = threading.Event()
         threading.Thread(target=self._pump, daemon=True).start()
         threading.Thread(target=self._wait_exit, daemon=True).start()
@@ -1691,7 +1773,13 @@ class Run:
 
     def _pump(self) -> None:
         assert self.proc.stdout
-        for raw in iter(self.proc.stdout.readline, b""):
+        stream = self.proc.stdout
+        for raw in iter(lambda: stream.readline(16384), b""):
+            clipped = len(raw) == 16384 and not raw.endswith(b"\n")
+            if clipped:
+                while chunk := stream.readline(16384):
+                    if chunk.endswith(b"\n"):
+                        break
             for enc in ("utf-8", "gbk"):
                 try:
                     text = raw.decode(enc)
@@ -1701,12 +1789,17 @@ class Run:
             else:
                 text = raw.decode("utf-8", "replace")
             text = ANSI.sub("", text.rstrip("\r\n"))
+            if clipped:
+                text += " …（单行输出已截断）"
             with self._lock:
                 self.lines.append({"t": text, "err": bool(ERROR_HINT.search(CLEAN_SUMMARY.sub("", text)))})
+                self.log_chars += len(text)
                 self.diagnostics.feed(text)
-                if len(self.lines) > 20000:
-                    del self.lines[:5000]
-                    self.first_line += 5000
+                if len(self.lines) > 20000 or self.log_chars > 4_000_000:
+                    drop = max(1, len(self.lines) // 4)
+                    self.log_chars -= sum(len(line["t"]) for line in self.lines[:drop])
+                    del self.lines[:drop]
+                    self.first_line += drop
         self.proc.stdout.close()
         self._eof.set()
 
@@ -1750,7 +1843,9 @@ class Run:
         if code and not stopped and not any(p["severity"] == "error" for p in problems):
             problems.append({"file": "", "line": 0, "col": 0, "severity": "error",
                              "message": f"进程退出码 {code}，详见运行输出", "source": "run"})
-        return {"id": self.id, "command": self.command, "running": running, "code": code,
+        failed = bool(code) or any(p["severity"] == "error" for p in problems)
+        state = "running" if running else "stopped" if stopped else "failed" if failed else "completed"
+        return {"id": self.id, "command": self.command, "running": running, "code": code, "state": state,
                 "started": self.started, "ended": ended, "stopped": stopped, "lines": lines,
                 "from": start, "next": total, "problems": problems}
 
@@ -1764,11 +1859,17 @@ def run_once(proj: dict, command: str | None = None, timeout: float = 30) -> dic
     cmd = command or proj.get("run")
     if not cmd:
         raise HubError("项目没有配置运行命令，用 --cmd 指定")
+    if not math.isfinite(timeout) or timeout < 0 or timeout > threading.TIMEOUT_MAX:
+        raise HubError("观察时限须为有效的非负秒数。")
     r = Run(proj, cmd)
-    alive = not r.finished.wait(timeout)
-    if alive:
-        r.stop()
+    try:
+        alive = not r.finished.wait(timeout)
+    finally:
+        if r.running:
+            r.stop()
     out = r.output()
     out["alive"] = alive
+    if alive:
+        out["state"] = "timeout"
     out["ok"] = (alive or out["code"] == 0) and not any(p["severity"] == "error" for p in out["problems"])
     return out

@@ -301,13 +301,14 @@ def main(argv: list[str] | None = None) -> int:
         elif a.cmd == "check":
             p = core.find_project(a.project)
             r = core.full_check(p, with_command=not a.no_command)
-            out(r, j, f"检查了 {r['files']} 个文件，用时 {r['seconds']}s\n" + fmt_problems(r["problems"]))
-            return 1 if any(x["severity"] == "error" for x in r["problems"]) else 0
+            summary = fmt_problems(r["problems"]) if r["ok"] is not None else ""
+            out(r, j, f"内置检查 {r['files']} 个文件，用时 {r['seconds']}s\n" + "\n".join(filter(None, [summary, r["note"]])))
+            return 2 if r["ok"] is None else int(not r["ok"])
         elif a.cmd == "run":
             p = core.find_project(a.project)
             r = core.run_once(p, a.command, a.timeout)
             tail = "\n".join(ln["t"] for ln in r["lines"][-60:])
-            state = "仍在运行（已在超时后停止）" if r["alive"] else f"退出码 {r['code']}"
+            state = "达到观察时限，已停止；仅确认进程在时限内未退出" if r["alive"] else f"退出码 {r['code']}"
             out(r, j, f"$ {r['command']}\n{tail}\n\n{state}\n" + fmt_problems(r["problems"]))
             return 0 if r["ok"] else 1
         elif a.cmd == "set":

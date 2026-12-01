@@ -165,6 +165,7 @@
             <button id="btn-edit" class="ghost small" hidden><svg class="ico"><use href="#i-edit"/></svg>编辑</button>
             <button id="btn-save" class="small" hidden><svg class="ico"><use href="#i-save"/></svg>保存</button>
             <button id="btn-file-code" class="ghost small" hidden><svg class="ico"><use href="#i-vscode"/></svg>在 VS Code 打开</button>
+            <button id="btn-file-preview" class="ghost small" hidden>预览此网页</button>
           </div>
           <div id="viewer" class="viewer"></div>
           <textarea id="editor" class="editor" aria-label="文件内容" spellcheck="false" hidden></textarea>
@@ -212,7 +213,7 @@
 
     <div class="tab" id="tab-run" hidden>
       <div class="run-bar">
-        <label class="cmd"><svg class="ico"><use href="#i-terminal"/></svg><input id="run-cmd" placeholder="运行命令，例如 python main.py / npm run dev"></label>
+        <label class="cmd"><svg class="ico"><use href="#i-terminal"/></svg><input id="run-cmd" list="run-suggestions" aria-label="项目运行命令" placeholder="运行命令，例如 python main.py / npm run dev"><datalist id="run-suggestions"></datalist></label>
         <button id="btn-run" class="go"><svg class="ico"><use href="#i-play"/></svg><span>运行</span></button>
         <button id="btn-stop" class="danger" disabled><svg class="ico"><use href="#i-stop"/></svg>停止</button>
         <span id="run-state" class="muted"></span>

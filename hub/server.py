@@ -9,7 +9,7 @@ import sys
 import threading
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from . import core, github, manage, push_review, search
 
@@ -157,7 +157,16 @@ def api_post(path: str, body: dict) -> object:
             return {"ok": True}
         if action == "preview":
             import webbrowser
-            webbrowser.open(f"http://127.0.0.1:{PREVIEW_PORT}/preview/{proj['id']}/{proj.get('preview') or 'index.html'}")
+            entry = body.get("file") or proj.get("preview") or "index.html"
+            full = core.safe_join(root, entry)
+            if os.path.isdir(full):
+                full = core.safe_join(root, os.path.join(entry, "index.html"))
+            if not os.path.isfile(full):
+                raise core.HubError("预览文件不存在，请重新选择文件或修改项目设置。")
+            rel = os.path.relpath(full, os.path.realpath(root)).replace(os.sep, "/")
+            url = f"http://127.0.0.1:{PREVIEW_PORT}/preview/{quote(proj['id'], safe='')}/{quote(rel)}"
+            if not webbrowser.open(url):
+                raise core.HubError(f"未能打开默认浏览器，可手动打开 {url}")
             return {"ok": True}
         if action == "open":
             core.open_in(root, body.get("target", "vscode"), body.get("file"), body.get("line"))
@@ -168,6 +177,8 @@ def api_post(path: str, body: dict) -> object:
                 if not isinstance(cmd, str) or not cmd.strip():
                     raise core.HubError("没有运行命令")
                 old = RUNS.get(proj["id"])
+                if "previousId" in body and body["previousId"] != (old.id if old else None):
+                    raise core.HubError("另一窗口已启动新的运行。本次操作已取消，请核对最新输出后重试。", code="run_changed")
                 if old and old.running:
                     old.stop()
                 r = core.Run(proj, cmd)
@@ -176,7 +187,9 @@ def api_post(path: str, body: dict) -> object:
         if action == "stop":
             with _lock:
                 run = RUNS.get(proj["id"])
-                if run and body.get("id", run.id) == run.id:
+                if run and body.get("id", run.id) != run.id:
+                    return {"ok": False, "message": "当前运行已变化，本次停止已取消。"}
+                if run:
                     run.stop()
             return {"ok": True}
         if action == "watch":
@@ -254,7 +267,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, fn())
         except core.HubError as e:
             if (e.details.get("reason") == "superseded"
-                    or e.details.get("code") in ("preview_already_pushed", "preview_declined")
+                    or e.details.get("code") in ("preview_already_pushed", "preview_declined", "run_changed")
                     or (e.details.get("status") == "reconcile" and e.details.get("destinations"))):
                 self._json(409, {**e.details, "error": str(e)})
             else:
@@ -295,14 +308,20 @@ class Handler(BaseHTTPRequestHandler):
         except core.HubError:
             return self._json(403, {"error": "forbidden"})
         if os.path.isdir(full):
-            full = os.path.join(full, "index.html")
+            try:
+                full = core.safe_join(base, os.path.join(rel, "index.html"))
+            except core.HubError:
+                return self._json(403, {"error": "forbidden"})
         if not os.path.isfile(full):
             return self._send(404, b"not found", "text/plain")
         ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
-        if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
-            ctype += "; charset=utf-8"
         with open(full, "rb") as fh:
-            self._send(200, fh.read(), ctype)
+            data = fh.read()
+        if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
+            encoding = core._source_encoding(data)
+            if encoding:
+                ctype += "; charset=" + {"utf-8-sig": "utf-8", "utf-16-le": "utf-16le", "utf-16-be": "utf-16be"}.get(encoding, encoding)
+        self._send(200, data, ctype)
 
     def _preview(self, rest: str) -> None:
         pid, _, rel = rest.partition("/")
@@ -328,18 +347,40 @@ class PreviewHandler(Handler):
         self._json(403, {"error": "read-only"})
 
 
+class HubHTTPServer(ThreadingHTTPServer):
+    preview: ThreadingHTTPServer | None = None
+
+    def server_close(self) -> None:
+        super().server_close()
+        if self.preview:
+            self.preview.shutdown()
+            self.preview.server_close()
+            self.preview = None
+
+
 def start(port: int = 8790) -> tuple[ThreadingHTTPServer, str]:
     """Bind both servers and start them on background threads. Returns (httpd, url)."""
     global PREVIEW_PORT
     mimetypes.add_type("application/javascript", ".js")
     mimetypes.add_type("application/javascript", ".mjs")
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    httpd = HubHTTPServer(("127.0.0.1", port), Handler)
     httpd.daemon_threads = True
+    preview_port = port + 1 if 0 < port < 65535 else 0
     port = httpd.server_address[1]
-    preview = ThreadingHTTPServer(("127.0.0.1", port + 1 if port else 0), PreviewHandler)
+    try:
+        try:
+            preview = ThreadingHTTPServer(("127.0.0.1", preview_port), PreviewHandler)
+        except OSError:
+            if not preview_port:
+                raise
+            preview = ThreadingHTTPServer(("127.0.0.1", 0), PreviewHandler)
+    except OSError:
+        httpd.server_close()
+        raise
     preview.daemon_threads = True
     PREVIEW_PORT = preview.server_address[1]
     threading.Thread(target=preview.serve_forever, daemon=True).start()
+    httpd.preview = preview
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return httpd, f"http://127.0.0.1:{port}/"
 
@@ -362,4 +403,6 @@ def serve(port: int = 8790, open_browser: bool = False) -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        httpd.shutdown()
+        httpd.server_close()
         shutdown()

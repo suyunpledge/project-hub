@@ -59,6 +59,51 @@ class ProjectWorkflowTests(unittest.TestCase):
                 self.assertEqual(file.read_bytes(), expected)
         file.write_bytes(b"a\r\nb\n")
         self.assertFalse(core.read_file(self.path, file.name)["editable"])
+        for encoding, bom in (("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff")):
+            file.write_bytes(bom + "原文\r\n".encode(encoding))
+            opened = core.read_file(self.path, file.name)
+            self.assertEqual(opened["content"], "原文\r\n")
+            core.write_file(self.path, file.name, "修改\n", opened["version"])
+            self.assertEqual(file.read_bytes(), bom + "修改\r\n".encode(encoding))
+
+    def test_entry_points_and_preview_with_special_characters(self):
+        bootstrap = self.project / "main.mjs"
+        bootstrap.touch()
+        self.assertEqual(core.detect(self.path)["run"], "node main.mjs")
+        bootstrap.unlink()
+        (self.project / "Main.java").touch()
+        self.assertEqual(core.detect(self.path)["run"], "java Main.java")
+        name = "首页 #1%.htm"
+        (self.project / name).write_bytes("<p>中文</p>".encode("gbk"))
+        self.assertEqual(core.detect(self.path)["preview"], name)
+        project = {"id": "项目", "path": self.path, "preview": name}
+        with patch.object(server, "_project", return_value=project), patch("webbrowser.open", return_value=True) as browser:
+            httpd, _ = server.start(0)
+            try:
+                server.api_post("/api/projects/项目/preview", {"file": name})
+                self.assertNotIn("/../", browser.call_args.args[0])  # browsers normalize these segments
+                with urlopen(browser.call_args.args[0], timeout=3) as response:
+                    self.assertEqual(response.headers.get_content_charset(), "gbk")
+                    self.assertIn("中文", response.read().decode("gbk"))
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+        (self.project / "other.html").touch()
+        self.assertEqual(core.detect(self.path)["preview"], "")
+
+    def test_no_checker_is_not_a_successful_check(self):
+        project = {"id": "example", "path": self.path}
+        self.assertIsNone(core.full_check(project)["ok"])
+        (self.project / "index.js").touch()
+        with patch("hub.core.shutil.which", return_value=None):
+            result = core.full_check(project)
+        self.assertIsNone(result["ok"])
+        self.assertIn("Node.js", result["note"])
+        (self.project / "config.json").write_text("{}", encoding="utf-8")
+        with patch("hub.core.shutil.which", return_value=None):
+            partial = core.full_check(project)
+        self.assertEqual(partial["files"], 1)
+        self.assertIsNone(partial["ok"])
 
     def test_selected_commit_across_branches_and_current_index(self):
         self.git("init", "-b", "main")
