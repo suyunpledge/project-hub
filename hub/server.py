@@ -11,13 +11,14 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from . import core, github, manage, push_review, search
+from . import board, core, github, manage, push_review, search
 
 STATIC = os.path.join(os.path.dirname(__file__), "static")
 RUNS: dict[str, core.Run] = {}          # project id -> latest run
 WATCHERS: dict[str, core.Watcher] = {}  # project id -> Watcher
 _lock = threading.Lock()
 PREVIEW_PORT = 0
+_INSTANCE = os.urandom(16).hex()
 
 
 def _project(pid: str) -> dict:
@@ -30,25 +31,33 @@ def api_get(path: str, q: dict) -> object:
     parts = [unquote(part) for part in path.strip("/").split("/")[1:]]
     one = lambda k, d=None: q.get(k, [d])[0]  # noqa: E731
     if parts == ["config"]:
-        return {"previewPort": PREVIEW_PORT, "root": str(core.ROOT),
+        return {"previewPort": PREVIEW_PORT, "root": str(core.ROOT), "instance": _INSTANCE,
                 "cliDirectory": str(core.ROOT.parent if core.INSTALLED else core.ROOT), "installed": core.INSTALLED}
     if parts == ["registry"]:
-        reg = core.load_registry()
-        reg.pop("pushPreviews", None)
-        reg.pop("pushPreviewHistory", None)
+        reg = core.load_catalog()
         for p in reg["projects"]:
             p["exists"] = os.path.isdir(p["path"])
             p["watching"] = p["id"] in WATCHERS
             run = RUNS.get(p["id"])
             p["running"] = bool(run and run.running)
+            pending = core.active_preview_summary(p["id"], warm_only=True)
+            if pending:
+                p["pendingPush"] = pending
         return reg
     if parts == ["scan"]:
         return core.scan(one("root", os.path.expanduser("~")), int(one("depth", "2")))
     if parts == ["search"]:
-        return search.search_projects(one("q", ""), one("group") or None, q.get("tag", []), one("kind") or None)[:50]
+        rows = search.search_projects(one("q", ""), one("group") or None, q.get("tag", []), one("kind") or None)
+        if one("view") == "ids":
+            return [row["id"] for row in rows]
+        if one("view") == "page":
+            limit = max(1, int(one("limit", "50")))
+            return {"projects": rows[:limit], "total": len(rows)}
+        return rows[:50]
     if parts == ["grep"]:
         return search.grep(one("pattern", ""), q.get("project") or None, one("group") or None, q.get("tag", []),
-                           one("regex") == "1", one("case") != "1", q.get("glob", []), int(one("max", "30")))
+                           one("regex") == "1", one("case") != "1", q.get("glob", []), int(one("max", "30")),
+                           whole_word=one("word") == "1")
     if parts == ["overview"]:
         return manage.overview(one("group") or None)
     if parts == ["github"]:
@@ -72,7 +81,12 @@ def api_get(path: str, q: dict) -> object:
         if sub == "commit":
             return core.git_show_commit(root, one("sha"))
         if sub == "push-review":
-            return push_review.read(proj, one("previewId"), status_only=one("statusOnly") == "1")
+            return push_review.read(proj, one("previewId"), status_only=one("statusOnly") == "1",
+                                    wait_seconds=float(one("wait", "0") or 0))
+        if sub == "push-history":
+            return core.push_history(proj["id"], int(one("limit", "20")))
+        if sub == "board":
+            return board.read(proj)
         if sub == "diff":
             return {"diff": core.git_diff(root, one("path"), one("staged") == "1")}
         if sub == "problems":
@@ -123,6 +137,13 @@ def api_post(path: str, body: dict) -> object:
             return core.push_project(proj, None, None, None, False, body.get("previewId"), use_preview_target=True)
         if action == "decline-push":
             return core.decline_preview(proj["id"], body.get("previewId"), body.get("reviewNote", ""))
+        if action == "sync":
+            return core.sync_branch(proj, body.get("branch") or None, body.get("remote") or None,
+                                    body.get("fromBranch") or None, strategy=body.get("strategy") or "rebase",
+                                    use_fetch_url=body.get("source") == "upstream",
+                                    expected_sha=body.get("expectedSha"), expected_destination=body.get("expectedDestination"))
+        if action == "board-record":
+            return board.record(proj, body.get("sha", ""), body.get("goal"))
         if action == "pin":
             manage.set_pinned([proj["id"]], bool(body.get("pinned", True)))
             return {"ok": True}
@@ -143,9 +164,8 @@ def api_post(path: str, body: dict) -> object:
             core.git_init(root)
             return {"ok": True}
         if action == "commit":
-            return core.commit_to_branch(root, body.get("branch", ""), body["message"],
-                                         body.get("files"), body.get("base"),
-                                         body.get("author"))
+            return board.commit(proj, body.get("branch", ""), body["message"],
+                                body.get("files"), body.get("base"), body.get("author"), goal=body.get("goal"))
         if action == "checkout":
             core.checkout(root, body["branch"], bool(body.get("create")))
             return {"ok": True}
@@ -266,7 +286,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self._json(200, fn())
         except core.HubError as e:
-            if (e.details.get("reason") == "superseded"
+            if (e.details.get("conflict") or e.details.get("reason") == "superseded"
                     or e.details.get("code") in ("preview_already_pushed", "preview_declined", "run_changed")
                     or (e.details.get("status") == "reconcile" and e.details.get("destinations"))):
                 self._json(409, {**e.details, "error": str(e)})
@@ -392,8 +412,31 @@ def shutdown() -> None:
         w.stop()
 
 
+def write_endpoint(url: str) -> None:
+    try:
+        with core._reg_lock, core._file_lock():
+            tmp = core.DATA_DIR / f"server.{os.getpid()}.tmp"
+            tmp.write_text(json.dumps({"url": url, "pid": os.getpid(), "instance": _INSTANCE}), "utf-8")
+            tmp.replace(core.DATA_DIR / "server.json")
+    except OSError:
+        pass
+
+
+def clear_endpoint(url: str) -> None:
+    try:
+        with core._reg_lock, core._file_lock():
+            ep = core.DATA_DIR / "server.json"
+            if ep.is_file():
+                owner = json.loads(ep.read_text("utf-8"))
+                if owner.get("url") == url and owner.get("instance") == _INSTANCE:
+                    ep.unlink()
+    except (OSError, ValueError):
+        pass
+
+
 def serve(port: int = 8790, open_browser: bool = False) -> None:
     httpd, url = start(port)
+    write_endpoint(url)
     print(f"Project Hub 已启动：{url}  (Ctrl+C 退出)", flush=True)
     if open_browser:
         import webbrowser
@@ -403,6 +446,7 @@ def serve(port: int = 8790, open_browser: bool = False) -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        clear_endpoint(url)
         httpd.shutdown()
         httpd.server_close()
         shutdown()

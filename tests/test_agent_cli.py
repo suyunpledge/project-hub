@@ -193,6 +193,45 @@ class AgentCliTests(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", "HEAD", repo=other), other_head)
         self.assertEqual(self.git("branch", "--list", branch, repo=other), "")
 
+    def test_preview_pinned_to_commit_and_confirmation_by_id(self):
+        self.git("init", "-qb", "main")
+        self.git("config", "user.name", "Tester")
+        self.git("config", "user.email", "test@example.invalid")
+        self.git("commit", "--allow-empty", "-qm", "base")
+        self.git("branch", "topic")
+        (self.repo / "release.txt").write_text("ready")
+        commit = self.cli("commit", self.pid, "-b", "topic", "-m", "publish this", "release.txt")
+        remotes = {name: self.root / (name + ".git") for name in ("origin", "release")}
+        for name, path in remotes.items():
+            self.git("init", "--bare", "-q", str(path))
+            self.git("remote", "add", name, str(path))
+        args = ("push", self.pid, "-b", "topic", "--remote", "release", "--to", "live", "--dry-run")
+        preview = self.cli(*args, "--expect-sha", commit["sha"])
+        token = preview["previewId"]
+        other = self.root / "another agent"
+        self.git("worktree", "add", "-q", str(other), "topic")
+        self.git("commit", "--allow-empty", "-qm", "another writer", repo=other)
+        mismatch = self.cli(*args, "--expect-sha", commit["sha"], expected=2)
+        self.assertEqual((mismatch["code"], mismatch["expectedSha"], mismatch["actualSha"]),
+                         ("unexpected_local_sha", commit["sha"], self.git("rev-parse", "topic")))
+        review = self.cli("push-review", self.pid, "--preview-id", token, "--status-only")
+        self.assertEqual(review["status"], "pending")
+        self.assertNotIn("comparisons", review)
+        self.assertIn("local_sha", self.cli("push", self.pid, "--preview-id", token, expected=2)["changes"])
+        next_sha = mismatch["actualSha"]
+        fresh = self.cli(*args, "--expect-sha", next_sha)
+        self.assertEqual(self.git("branch", "--show-current"), "main")
+        confirm = ("push", self.pid, "--preview-id", fresh["previewId"])
+        wrong = self.cli(*confirm, "--remote", "origin", "--to", "test", expected=2)
+        self.assertEqual((wrong["reason"], wrong["changes"]), ("argument_mismatch", ["remote", "target"]))
+        self.assertEqual(wrong["reviewArguments"], fresh["reviewArguments"])
+        self.assertEqual(self.git("for-each-ref", repo=remotes["release"]), "")
+        self.assertEqual(self.cli(*confirm)["sha"], next_sha)
+        self.assertEqual(self.git("for-each-ref", "--format=%(refname) %(objectname)", repo=remotes["release"]),
+                         "refs/heads/live " + next_sha)
+        self.assertEqual(self.git("for-each-ref", repo=remotes["origin"]), "")
+        self.assertEqual(self.cli(*confirm, expected=2)["code"], "preview_already_pushed")
+
     def test_formal_push_detects_changes_since_preview(self):
         self.git("init", "-qb", "main")
         self.git("config", "user.name", "Tester")
@@ -223,6 +262,16 @@ class AgentCliTests(unittest.TestCase):
                 tip = self.git("for-each-ref", "--format=%(objectname)", "refs/heads/" + scenario, repo=original)
                 self.assertEqual(tip, base if scenario == "remote_tip" else "")
                 self.assertEqual(self.git("for-each-ref", "refs/heads/" + scenario, repo=replacement), "")
+                review = self.cli("push-review", self.pid, "--preview-id", previous["previewId"], "--status-only")
+                self.assertEqual((review["status"], review["conflict"]), ("stale", error["conflict"]))
+                if scenario == "local_sha":
+                    # Even a return to the original SHA cannot revive the invalidated approval.
+                    latest_sha = self.git("rev-parse", "HEAD")
+                    self.git("update-ref", "refs/heads/main", previous["sha"], latest_sha)
+                    replay = self.cli(*guarded, expected=2)
+                    self.assertEqual(replay["conflict"], review["conflict"])
+                    self.assertEqual(self.git("for-each-ref", "refs/heads/" + scenario, repo=original), "")
+                    self.git("update-ref", "refs/heads/main", latest_sha, previous["sha"])
                 self.assertEqual(self.cli(*guarded, expected=2)["code"], "preview_stale")
                 fresh = self.cli(*args, "--dry-run")
                 self.assertEqual(self.cli(*args, "--preview-id", fresh["previewId"])["sha"], self.git("rev-parse", "HEAD"))

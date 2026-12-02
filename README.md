@@ -32,7 +32,7 @@ python hub.py install-shortcuts
 | 位置 | 能做什么 |
 |---|---|
 | 总览 | 所有项目的分支、未提交改动、待推送/落后、最近提交、远端一览；按状态筛选 |
-| 搜索（Ctrl K） | 按名称/标签/备注相关度排序，支持模糊匹配；Tab 切到**跨项目代码搜索**，回车直接打开到那一行 |
+| 搜索（Ctrl K） | 按名称、标签、分组或路径查找项目，支持全半角、缩写和近似拼写。按 Tab 切到跨项目代码搜索，可按整词、大小写和文件类型筛选并打开命中行 |
 | 侧栏 | 分组、置顶、拖动换组；Ctrl/Shift 多选后批量移组、加标签、置顶 |
 | 源码 | 文件树 + 语法高亮；查看工作区或任一分支；直接编辑保存 |
 | 变更 | 逐文件 diff，勾选文件提交到当前或**任意其他分支**（不切换工作区） |
@@ -40,6 +40,7 @@ python hub.py install-shortcuts
 | 运行 / 问题 | 运行命令、实时输出、解析报错位置；保存即检查 Python/JS/JSON |
 | GitHub | 授权后一键「发布到 GitHub」（新建仓库 + 推送）；设置 Agent 可做的事 |
 | 推送审核 | 按 Agent 提供的预演编号核对分支、各地址的提交和文件差异，确认推送或退回审核意见 |
+| Agent 协作 | 推送冲突通知发给持有预演的在线 Agent，可定位改动文件和行；通过 Hub 提交后自动记录目标和文件范围，并返回该项目的留言板路径 |
 
 在「源码」中打开工作区的 HTML 或 HTM 文件，保存修改后可点「预览此网页」。静态网页直接预览；
 需要后端或前端开发服务器的项目，在「运行」里启动项目命令，再打开程序输出的本地地址。
@@ -66,7 +67,8 @@ hub mcp-config     # 输出带本机实际路径的 Claude Code 命令、Codex �
 ```
 
 MCP 工具：`hub_search` `hub_grep` `hub_overview` `hub_info` `hub_status` `hub_commit` `hub_check`
-`hub_run` `hub_push` `hub_push_review` `github_status` `github_create_repo` `github_publish_project`。
+`hub_run` `hub_push` `hub_push_review` `hub_sync` `hub_board` `hub_board_record` `github_status` `github_create_repo` `github_publish_project`。
+Agent 提交后可直接用回执中的 `nextPreviewArguments` 预演指定提交。推送遇到分叉时，恢复回执会绑定本地提交、远端、目标分支和推送地址；同步前或重新预演时发现目标已经变化，Hub 会停下来提示核对。
 安装版可点击「Agent」查看适合当前项目的 PowerShell 命令。首次审核时，让 Agent 把预演返回的 `reviewFragment` 接在当前 Project Hub 地址后，在运行 Hub 的电脑上打开。确认前核对项目、目标分支和每个推送地址。退回意见和各地址的推送结果都可以用原预演编号查询。命令行用法见 [AGENTS.md](AGENTS.md)。
 
 ## 安全

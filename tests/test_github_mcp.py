@@ -292,8 +292,23 @@ class GitHubMcpTests(unittest.TestCase):
         core.git(path, "switch", "main")
         Path(path, "untracked").write_text("private draft", encoding="utf-8")
         args = {"project": "id:" + pid, "dryRun": True, "branch": "topic", "remote": "release", "to": "live"}
-        preview = mcp_server._call("hub_push", args)
+        err, missing = self.call("hub_push", {**args, "dryRun": False, "previewId": None})
+        self.assertTrue(err)
+        self.assertEqual(missing["code"], "preview_id_required")
+        self.assertEqual(core.git(repos[0], "rev-parse", "refs/heads/live").strip(), old_sha)
+        preview = mcp_server._call("hub_push", {**args, "expectedSha": core.git(path, "rev-parse", "topic").strip()})
         read = {"project": args["project"], "previewId": preview["previewId"]}
+        for extra, code in [({"dryRun": "false"}, "invalid_push_mode"), ({"previewId": None}, "preview_id_required"),
+                            ({"previewId": preview["previewId"]}, "push_mode_conflict"),
+                            ({"expectedSha": None}, "invalid_expected_sha"), ({"expectedSha": "HEAD"}, "invalid_expected_sha"),
+                            ({"expectedSha": old_sha}, "unexpected_local_sha")]:
+            err, details = self.call("hub_push", {**args, **extra})
+            self.assertTrue(err)
+            self.assertEqual(details["code"], code)
+        with patch("hub.push_review._compare", side_effect=AssertionError("status poll computed diffs")):
+            light = mcp_server._call("hub_push_review", preview["reviewArguments"])
+            self.assertEqual((light["previewId"], light["status"]), (preview["previewId"], "pending"))
+            self.assertNotIn("comparisons", light)
         review = mcp_server._call("hub_push_review", read)
         self.assertEqual(review["pushArguments"], {k: v for k, v in {**args, **read}.items() if k != "dryRun"})
         self.assertTrue(review["reviewFragment"].endswith(":push:" + read["previewId"]))

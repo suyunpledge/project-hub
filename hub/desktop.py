@@ -12,29 +12,16 @@ If an instance is already running, a second launch just opens another window ont
 """
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import subprocess
 import sys
 import threading
-import urllib.request
 from pathlib import Path
 
 from . import core, server
 
 ICON = Path(__file__).parent / "static" / "icon.ico"
-
-
-def _existing(port: int) -> str | None:
-    url = f"http://127.0.0.1:{port}/"
-    try:
-        with urllib.request.urlopen(url + "api/config", timeout=1) as r:
-            if "previewPort" in json.loads(r.read()):
-                return url
-    except (OSError, ValueError):
-        pass
-    return None
 
 
 def _find_browser() -> str | None:
@@ -52,15 +39,29 @@ def _find_browser() -> str | None:
     return shutil.which("msedge") or shutil.which("chrome") or shutil.which("chromium")
 
 
+def _enable_win_dpi_and_dark() -> None:
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
 def open_window(url: str) -> None:
     """Show ``url`` in an app window and block until it is closed."""
+    _enable_win_dpi_and_dark()
     try:
         import webview  # type: ignore
     except ImportError:
         webview = None
     if webview:
-        webview.create_window("Project Hub", url, width=1440, height=920, min_size=(960, 600),
-                              background_color="#050814")
+        webview.create_window("Project Hub · 本机项目仓库", url, width=1480, height=920, min_size=(1020, 640),
+                              background_color="#050814", text_select=True)
         webview.start()
         return
     browser = _find_browser()
@@ -68,9 +69,10 @@ def open_window(url: str) -> None:
         profile = core.DATA_DIR / "desktop-profile"
         profile.mkdir(parents=True, exist_ok=True)
         proc = subprocess.Popen([
-            browser, f"--app={url}", f"--user-data-dir={profile}", "--window-size=1440,920",
-            "--no-first-run", "--no-default-browser-check", "--disable-features=Translate",
-            "--disable-sync",
+            browser, f"--app={url}", f"--user-data-dir={profile}", "--window-size=1480,920",
+            "--no-first-run", "--no-default-browser-check",
+            "--disable-features=Translate,msEdgeSidebarV2,msHubApps,EdgeCollections",
+            "--disable-sync", "--disable-extensions",
         ])
         proc.wait()
         return
@@ -88,20 +90,29 @@ def _log_to_file() -> None:
         sys.stdout = sys.stderr = fh
 
 
-def main(port: int = 8790) -> None:
+def _with_fragment(url: str, fragment: str) -> str:
+    frag = (fragment or "").strip()
+    if not frag:
+        return url
+    return url.rstrip("/") + "/#" + frag.lstrip("#")
+
+
+def main(port: int = 8790, fragment: str = "") -> None:
     _log_to_file()
-    url = _existing(port)
+    url = core.active_hub_url()
     if url:  # already running: just open another window onto it
-        open_window(url)
+        open_window(_with_fragment(url, fragment))
         return
     try:
         httpd, url = server.start(port)
     except OSError:  # port taken by something else
         httpd, url = server.start(0)
+    server.write_endpoint(url)
     print(f"Project Hub desktop: {url}", flush=True)
     try:
-        open_window(url)
+        open_window(_with_fragment(url, fragment))
     finally:
+        server.clear_endpoint(url)
         httpd.shutdown()
         httpd.server_close()
         server.shutdown()

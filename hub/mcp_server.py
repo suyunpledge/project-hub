@@ -13,10 +13,12 @@ actions granted there (create repositories / push).
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
+import threading
 import traceback
 
-from . import __version__, core, github, manage, push_review, search
+from . import __version__, board, core, github, manage, push_conflict, push_review, search
 
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SERVER = {"name": "project-hub", "title": "Project Hub", "version": __version__}
@@ -39,13 +41,14 @@ def _tool(name, title, description, props, required=(), read_only=False, destruc
 TOOLS = [
     _tool("hub_search", "查找项目",
           "按关键词（名称/标签/备注/分组/路径，全部命中）、分组、标签、类型查找已登记项目，按相关度排序；"
-          "精确匹配不到时返回模糊匹配（fuzzy=true）。返回的 ref 可直接传给其他工具。",
+          "近似候选标记 fuzzy=true。strict=true 只返回直接匹配。返回的 ref 可直接传给其他工具。",
           {"query": S, "group": S, "tags": ARR, "kind": {"type": "string", "description": "python/node/web/git/…"},
-           "missing": {**B, "description": "只看目录已失效的登记"}}, read_only=True),
+           "missing": {**B, "description": "只看目录已失效的登记"}, "strict": B}, read_only=True),
     _tool("hub_grep", "跨项目搜索代码",
-          "在多个项目的文件内容中搜索（git grep，包含未跟踪文件，遵守 .gitignore）。",
+          "在多个项目中逐行查找文本。regex=true 使用 Python 正则。Git 工作树包括未跟踪且未忽略的文件。",
           {"pattern": S, "projects": {**ARR, "description": "限定项目引用；省略则按 group/tags 选择，再省略则全部"},
            "group": S, "tags": ARR, "regex": B, "ignoreCase": B,
+           "wholeWord": {**B, "description": "只匹配完整词或标识符"},
            "globs": {**ARR, "description": "文件通配，如 *.py"}, "maxHits": {**I, "description": "每个项目最多返回的行数"}},
           ["pattern"], read_only=True),
     _tool("hub_overview", "项目总览",
@@ -56,22 +59,42 @@ TOOLS = [
     _tool("hub_status", "Git 状态", "当前分支、分支列表和未提交改动。", {"project": PROJECT}, ["project"], read_only=True),
     _tool("hub_commit", "提交到分支",
           "把工作区文件提交到指定分支。分支不是当前分支时不会切换工作区；分支不存在会从 HEAD 新建。"
-          "建议列出自己改过的 files。",
-          {"project": PROJECT, "message": S, "branch": S, "files": ARR, "base": S, "author": {**S, "description": "Name <email>"}},
+          "用 goal 留言说明目标，Hub 自动记录实际改动文件。提交后用 board.openArguments 打开 hub_board。"
+          "将 nextPreviewArguments 原样传给 hub_push 可预演此提交，亦可显式补充 remote 和 to。",
+          {"project": PROJECT, "message": S, "branch": S, "files": ARR, "base": S, "goal": S, "author": {**S, "description": "Name <email>"}},
           ["project", "message"]),
+    _tool("hub_board", "打开项目留言板", "返回本机文件路径和最近 20 条留言。", {"project": PROJECT}, ["project"], read_only=True),
+    _tool("hub_board_record", "补记提交留言", "提交成功但未能保存留言时使用，同一 SHA 仅记一次。",
+          {"project": PROJECT, "sha": S, "goal": S}, ["project", "sha"]),
     _tool("hub_check", "检查错误", "内置语法检查（Python/JS/JSON）+ 项目配置的检查命令。",
           {"project": PROJECT, "runCommand": {**B, "description": "是否运行项目的检查命令，默认 true"}},
           ["project"], read_only=True),
     _tool("hub_run", "运行并捕获报错", "运行项目命令最多 timeout 秒，返回输出尾部和解析出的报错位置。",
           {"project": PROJECT, "command": S, "timeout": {"type": "number"}}, ["project"]),
-    _tool("hub_push_review", "核对推送预演", "按编号查看预演或最终回执。多地址推送中断时，"
-          "delivery.destinations 是最近的执行或核对结果，destinations[].action 是原预演计划。",
-          {"project": PROJECT, "previewId": S}, ["project", "previewId"], read_only=True),
+    _tool("hub_push_review", "核对推送预演", "按编号查看预演或最终回执。可设 waitSeconds 阻塞等待人工确认/退回或冲突变化。"
+          "多地址推送中断时，delivery.destinations 是最近的执行或核对结果，destinations[].action 是原预演计划。",
+          {"project": PROJECT, "previewId": S,
+           "statusOnly": {**B, "description": "等待审核时设为 true，跳过提交和文件差异计算"},
+           "waitSeconds": {"type": "number", "description": "等待状态离开 pending 的最长秒数（0-120），有结果即刻返回"}},
+          ["project", "previewId"], read_only=True),
     _tool("hub_push", "推送分支",
-          "推送本地分支到已配置的远端。先 dryRun=true 预演拿到 previewId，再带 previewId 正式推送。"
-          "把 reviewFragment 附到 Hub 地址供人审核，或用 hub_push_review 核对。正式推送可原样使用 pushArguments。"
+          "推送本地分支到已配置的远端。先 dryRun=true 预演拿到 previewId、reviewUrl 与 preflight 摘要，再带 previewId 正式推送。"
+          "预演可传入提交回执的 expectedSha。把 reviewUrl（或 reviewFragment）交给人工审核，用 hub_push_review(waitSeconds=...) 等待结果。"
+          "遇到 non_fast_forward 可核对目标后调用 hub_sync，同步完成后重新预演。"
           "推送 github.com 远端需要用户已授权「推送」。",
-          {"project": PROJECT, "branch": S, "remote": S, "to": S, "dryRun": B, "previewId": S},
+          {"project": PROJECT, "branch": S, "remote": S, "to": S, "dryRun": B, "previewId": S,
+           "expectedSha": {**S, "description": "仅用于预演；要求本地分支指向指定的完整提交 SHA"},
+           "expectedDestination": {**S, "description": "预演时原样传入同步回执中的目标指纹"}},
+          ["project"], destructive=True, open_world=True),
+    _tool("hub_sync", "同步远端分支",
+          "将远端提交整合到指定本地分支。rebase（默认）会改写本地提交，merge 会保留分支历史。"
+          "适合处理 non_fast_forward 或推送前同步远端。遇到代码冲突时不会改动工作区，直接返回 conflictingFiles。",
+          {"project": PROJECT, "branch": {**S, "description": "本地分支，默认当前分支"},
+           "remote": {**S, "description": "Git 远端名称，默认按分支推送配置自动选择"},
+           "fromBranch": {**S, "description": "要整合的远端分支名，默认与本地分支同名"},
+           "expectedSha": {**S, "description": "恢复回执中的完整本地提交 SHA"},
+           "expectedDestination": {**S, "description": "恢复回执中的目标指纹"},
+           "strategy": {"type": "string", "enum": ["rebase", "merge"], "description": "整合方式：rebase（默认）或 merge"}},
           ["project"], destructive=True, open_world=True),
     _tool("github_status", "GitHub 授权状态", "是否已连接 GitHub、账号、以及用户授予 Agent 的权限（建仓 / 推送）。",
           {}, read_only=True, open_world=True),
@@ -86,21 +109,14 @@ TOOLS = [
 ]
 
 
-def _guard_github_push(project: str) -> None:
-    """Pushing a github.com remote through MCP needs the user's push grant."""
-    p = core.find_project(project)
-    urls = core.git(p["path"], "remote", "-v", check=False)
-    if "github.com" in urls:
-        github.require("push")
-
-
-def _call(name: str, a: dict):
+def _call(name: str, a: dict, *, cancelled=None):
     if name == "hub_search":
         return search.search_projects(a.get("query", ""), a.get("group"), a.get("tags") or [], a.get("kind"),
-                                      bool(a.get("missing")))
+                                      bool(a.get("missing")), fuzzy=not a.get("strict", False))
     if name == "hub_grep":
         return search.grep(a["pattern"], a.get("projects"), a.get("group"), a.get("tags"), bool(a.get("regex")),
-                           a.get("ignoreCase", True), a.get("globs"), a.get("maxHits", 50))
+                           a.get("ignoreCase", True), a.get("globs"), a.get("maxHits", 50),
+                           whole_word=a.get("wholeWord", False))
     if name == "hub_overview":
         return manage.overview(a.get("group"))
     if name == "hub_info":
@@ -114,8 +130,12 @@ def _call(name: str, a: dict):
         return core.git_info(core.find_project(a["project"])["path"])
     if name == "hub_commit":
         p = core.find_project(a["project"])
-        return core.commit_to_branch(p["path"], a.get("branch", ""), a["message"], a.get("files") or None,
-                                     a.get("base"), a.get("author"))
+        return board.commit(p, a.get("branch", ""), a["message"], a.get("files") or None,
+                            a.get("base"), a.get("author"), goal=a.get("goal"))
+    if name == "hub_board":
+        return board.read(core.find_project(a["project"]))
+    if name == "hub_board_record":
+        return board.record(core.find_project(a["project"]), a["sha"], a.get("goal"))
     if name == "hub_check":
         return core.full_check(core.find_project(a["project"]), with_command=a.get("runCommand", True))
     if name == "hub_run":
@@ -125,12 +145,29 @@ def _call(name: str, a: dict):
     if name == "hub_push_review":
         if not a.get("previewId"):
             raise core.HubError("请指定要审核的预演编号。", code="preview_id_required")
-        return push_review.read(core.find_project(a["project"]), a["previewId"])
+        status_only = a.get("statusOnly", False)
+        if not isinstance(status_only, bool):
+            raise core.HubError("statusOnly 需要布尔值 true 或 false。", code="invalid_review_mode")
+        return push_review.read(core.find_project(a["project"]), a["previewId"], status_only=status_only,
+                                wait_seconds=a.get("waitSeconds", 0), cancelled=cancelled)
+    if name in ("hub_push", "hub_sync"):
+        if "expectedSha" in a and a["expectedSha"] is None:
+            raise core.HubError("expectedSha 为空，请核对回执中的完整 SHA。", code="invalid_expected_sha")
+        if "expectedDestination" in a and a["expectedDestination"] is None:
+            raise core.HubError("expectedDestination 为空，请核对回执中的目标指纹。", code="invalid_expected_destination")
     if name == "hub_push":
-        if not a.get("dryRun"):
-            _guard_github_push(a["project"])
+        dry_run = a.get("dryRun", False)
+        if not isinstance(dry_run, bool):
+            raise core.HubError("dryRun 需要布尔值 true 或 false。", code="invalid_push_mode")
+        if "previewId" in a:
+            core._require_preview_id(a["previewId"])
         return core.push_project(core.find_project(a["project"]), a.get("branch"), a.get("remote"), a.get("to"),
-                                 bool(a.get("dryRun")), a.get("previewId"))
+                                 dry_run, a.get("previewId"), expected_sha=a.get("expectedSha"), agent_push=True,
+                                 expected_destination=a.get("expectedDestination"))
+    if name == "hub_sync":
+        return core.sync_branch(core.find_project(a["project"]), a.get("branch"), a.get("remote"),
+                                a.get("fromBranch"), strategy=a.get("strategy", "rebase"),
+                                expected_sha=a.get("expectedSha"), expected_destination=a.get("expectedDestination"))
     if name == "github_status":
         return github.status()
     if name == "github_create_repo":
@@ -151,18 +188,29 @@ def _result(payload, is_error=False) -> dict:
     return res
 
 
-def handle(msg: dict) -> dict | None:
+def handle(msg: dict, session=None, *, cancelled=None) -> dict | None:
     method, mid = msg.get("method"), msg.get("id")
     if mid is None:  # notification (initialized, cancelled, …)
+        if session and method == "notifications/initialized":
+            session.ready = True
+        if session and method == "notifications/cancelled":
+            session.cancel_wait((msg.get("params") or {}).get("requestId"))
         return None
     try:
         if method == "initialize":
             wanted = (msg.get("params") or {}).get("protocolVersion")
             return _ok(mid, {"protocolVersion": wanted if wanted in PROTOCOLS else PROTOCOLS[0],
-                             "capabilities": {"tools": {"listChanged": False}}, "serverInfo": SERVER,
+                             "capabilities": {"tools": {"listChanged": False}, "logging": {}}, "serverInfo": SERVER,
                              "instructions": "管理本机已登记项目：查找、跨项目搜代码、提交到分支、检查/运行、推送；"
                                              "用户授权后可新建 GitHub 仓库并发布项目。项目引用优先用 hub_search 返回的 ref。"})
         if method == "ping":
+            return _ok(mid, {})
+        if method == "logging/setLevel":
+            level = (msg.get("params") or {}).get("level")
+            if level not in _LEVELS:
+                return _err(mid, -32602, "Unknown log level")
+            if session:
+                session.level = level
             return _ok(mid, {})
         if method == "tools/list":
             return _ok(mid, {"tools": TOOLS})
@@ -171,12 +219,29 @@ def handle(msg: dict) -> dict | None:
             name, args = params.get("name"), params.get("arguments") or {}
             if name not in {t["name"] for t in TOOLS}:
                 return _err(mid, -32602, f"Unknown tool: {name}")
+            exec_token = (args.get("previewId") if session and name == "hub_push"
+                          and not args.get("dryRun") and isinstance(args.get("previewId"), str) else None)
+            if exec_token:
+                session.begin_exec(exec_token)
             try:
-                return _ok(mid, _result(_call(name, args)))
+                result = _call(name, args, cancelled=cancelled)
+                if session and session.ready and name == "hub_push":
+                    if result.get("dryRun"):
+                        session.watch(result["project"], result["previewId"])
+                    elif result.get("previewId"):
+                        session.unwatch(result["project"], result["previewId"])
+                if session and name == "hub_commit":
+                    session.notify("notice", {"type": "open_project_board", "sha": result["sha"], **result["board"]})
+                return _ok(mid, _result(result))
             except core.HubError as e:
+                if session and e.details.get("conflict"):
+                    session.notify("error", e.details["conflict"])
                 return _ok(mid, _result({"error": str(e), **e.details}, True))
             except (KeyError, TypeError, ValueError) as e:
                 return _ok(mid, _result({"error": f"参数错误：{type(e).__name__}: {e}"}, True))
+            finally:
+                if exec_token:
+                    session.end_exec(exec_token)
         return _err(mid, -32601, f"Method not found: {method}")
     except Exception as e:  # never let one request kill the server
         traceback.print_exc(file=sys.stderr)
@@ -191,10 +256,159 @@ def _err(mid, code, message):
     return {"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": message}}
 
 
+_LEVELS = ("debug", "info", "notice", "warning", "error", "critical", "alert", "emergency")
+
+
+class _Session:
+    def __init__(self, send):
+        self.send = send
+        self.ready = False
+        self.level = "info"
+        self.stop = threading.Event()
+        self.lock = threading.Lock()
+        self.previews = {}
+        self.executing = set()
+        self.worker = None
+        self.waits = {}
+
+    def cancel_wait(self, mid):
+        with self.lock:
+            if isinstance(mid, (int, str)) and mid in self.waits:
+                self.waits[mid].set()
+
+    def dispatch_wait(self, msg):
+        params = msg.get("params")
+        if msg.get("method") != "tools/call" or not isinstance(params, dict) or params.get("name") != "hub_push_review":
+            return False
+        args = params.get("arguments")
+        wait = args.get("waitSeconds") if isinstance(args, dict) else None
+        mid = msg.get("id")
+        if not isinstance(mid, (int, str)) or type(wait) not in (float, int) or not 0 < wait <= 120:
+            return False
+        with self.lock:
+            if len(self.waits) >= 4 or mid in self.waits:
+                self.send(_err(mid, -32000, "当前审核等待请求仍在处理中，请稍后再试。"))
+                return True
+            cancelled = self.waits[mid] = threading.Event()
+
+        def run():
+            try:
+                reply = handle(msg, self, cancelled=cancelled)
+                if reply and not self.stop.is_set() and not cancelled.is_set():
+                    self.send(reply)
+            finally:
+                with self.lock:
+                    self.waits.pop(mid, None)
+
+        threading.Thread(target=run, daemon=True).start()
+        return True
+
+    def notify(self, level, data):
+        if self.ready and not self.stop.is_set() and _LEVELS.index(level) >= _LEVELS.index(self.level):
+            if data.get("type") == "push_conflict":
+                data = {**data, "message": push_conflict.describe(data)}
+            self.send({"jsonrpc": "2.0", "method": "notifications/message",
+                       "params": {"level": level, "logger": "project-hub", "data": data}})
+
+    def begin_exec(self, token: str):
+        with self.lock:
+            self.executing.add(token)
+
+    def end_exec(self, token: str):
+        with self.lock:
+            self.executing.discard(token)
+
+    def unwatch(self, pid: str, token: str):
+        with self.lock:
+            if self.previews.get(pid) == token:
+                del self.previews[pid]
+
+    def watch(self, pid, token):
+        with self.lock:
+            self.previews[pid] = token
+            if self.worker is None:
+                self.worker = threading.Thread(target=self._monitor, daemon=True)
+                self.worker.start()
+
+    def _monitor(self):
+        while not self.stop.wait(5):
+            with self.lock:
+                watches = list(self.previews.items())
+            for pid, token in watches:
+                if self.stop.is_set():
+                    return
+                try:
+                    self.check(pid, token)
+                except (core.HubError, OSError, subprocess.TimeoutExpired):
+                    continue
+
+    def check(self, pid, token):
+        with self.lock:
+            if token in self.executing:
+                return
+        reg = core.load_registry()
+        saved = reg.get("pushPreviews", {}).get(pid, {})
+        level, event = "error", None
+        if saved.get("previewId") == token and not core.preview_expired(saved):
+            project = next((p for p in reg["projects"] if p["id"] == pid), None)
+            if project:
+                error = push_conflict.inspect(project, saved)
+                if not error:
+                    return
+                event = error.details["conflict"]
+                if error.details.get("code") == "preview_stale" and not saved.get("attempted") and not saved.get("stale"):
+                    with core._project_push_lock(pid, wait=False):
+                        core._invalidate_preview(pid, token, error)
+                latest = core.load_registry().get("pushPreviews", {}).get(pid, {})
+                if (latest.get("previewId") != token or core.preview_expired(latest)
+                        or latest.get("attempted") != saved.get("attempted") or latest.get("delivery") != saved.get("delivery")):
+                    return
+        else:
+            receipt = next((r for r in reversed(reg.get("pushPreviewHistory", {}).get(pid, []))
+                            if r.get("previewId") == token), None)
+            if receipt and receipt.get("status") == "declined":
+                level = "warning"
+                event = {
+                    "type": "push_review_declined",
+                    "project": pid,
+                    **receipt,
+                    "message": (f"推送预演已被审核人退回 · {pid}（{receipt['branch']} → "
+                                f"{receipt['remote']}/{receipt['target']}）\n审核意见：{receipt.get('reviewNote') or '未填写意见'}"),
+                }
+            elif receipt and receipt.get("status") == "pushed":
+                level = "notice"
+                event = {
+                    "type": "push_review_pushed",
+                    "project": pid,
+                    **receipt,
+                    "message": (f"该预演已完成推送 · {pid}（{receipt['branch']} → "
+                                f"{receipt['remote']}/{receipt['target']} @ {receipt['sha'][:12]}）"),
+                }
+        with self.lock:
+            if self.previews.get(pid) != token or token in self.executing:
+                return
+            del self.previews[pid]
+        if event:
+            self.notify(level, event)
+
+
 def serve() -> None:
     """Newline-delimited JSON-RPC on stdin/stdout. Logs go to stderr only."""
     stdin = sys.stdin.buffer
     stdout = sys.stdout.buffer
+    lock = threading.Lock()
+    def send(data):
+        with lock:
+            stdout.write(json.dumps(data, ensure_ascii=False).encode("utf-8") + b"\n")
+            stdout.flush()
+    session = _Session(send)
+    try:
+        _serve_requests(stdin, session)
+    finally:
+        session.stop.set()
+
+
+def _serve_requests(stdin, session):
     for raw in stdin:
         raw = raw.strip()
         if not raw:
@@ -205,13 +419,14 @@ def serve() -> None:
             reply = _err(None, -32700, "Parse error")
         else:
             if isinstance(msg, list):  # batch
-                replies = [r for r in (handle(m) for m in msg if isinstance(m, dict)) if r]
+                replies = [r for r in (handle(m, session) for m in msg if isinstance(m, dict)) if r]
                 reply = replies or None
             else:
-                reply = handle(msg) if isinstance(msg, dict) else _err(None, -32600, "Invalid Request")
+                if isinstance(msg, dict) and session.dispatch_wait(msg):
+                    continue
+                reply = handle(msg, session) if isinstance(msg, dict) else _err(None, -32600, "Invalid Request")
         if reply is not None:
-            stdout.write(json.dumps(reply, ensure_ascii=False).encode("utf-8") + b"\n")
-            stdout.flush()
+            session.send(reply)
 
 
 def config_snippets(python: str, script: str) -> dict:

@@ -29,7 +29,7 @@ import argparse
 import json
 import sys
 
-from hub import core, push_review
+from hub import board, core, push_conflict, push_review
 
 if sys.stdout:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -56,6 +56,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sp.add_parser("desktop", help="以桌面应用窗口打开")
     s.add_argument("--port", type=int, default=8790)
+    s.add_argument("--open", dest="fragment", default="", help="打开时直接定位的锚点（如 #project:push:previewId）")
     sp.add_parser("install-shortcuts", help="创建桌面和开始菜单快捷方式")
     s = sp.add_parser("serve", help="只启动服务")
     s.add_argument("--port", type=int, default=8790)
@@ -69,6 +70,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--tag", action="append", default=[], help="必需的标签，可重复")
     s.add_argument("--kind", help="项目类型，如 python、node、web、git")
     s.add_argument("--missing", action="store_true", help="仅显示目录已失效的登记")
+    s.add_argument("--strict", action="store_true", help="只返回直接匹配的项目，跳过近似匹配")
     s = sp.add_parser("tag", help="查看或增减项目标签")
     s.add_argument("project")
     s.add_argument("--add", action="append", default=[], help="添加一个标签，可重复")
@@ -107,7 +109,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--base")
     s.add_argument("--author")
     s.add_argument("--allow-empty", action="store_true")
+    s.add_argument("--goal", help="留言板中的改动目标，默认采用提交说明")
     s.add_argument("files", nargs="*")
+    s = sp.add_parser("board", help="打开项目留言板或按已有提交补记目标和范围")
+    s.add_argument("project")
+    s.add_argument("--commit", help="要补记留言的完整提交 SHA")
+    s.add_argument("--goal", help="补记目标，默认使用提交说明")
     s = sp.add_parser("push", help="将本地分支的已提交内容推送到已配置的远端")
     s.add_argument("project")
     s.add_argument("-b", "--branch", help="本地分支，默认当前分支")
@@ -116,9 +123,21 @@ def build_parser() -> argparse.ArgumentParser:
     mode = s.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="连接远端预演推送并记录目标状态")
     mode.add_argument("--preview-id", help="按指定的成功预演核对并推送")
+    s.add_argument("--expect-sha", help="预演前核对本地分支，指定要发布的完整提交 SHA")
+    s.add_argument("--expect-destination", help="核对恢复回执中记录的推送目标指纹")
     s = sp.add_parser("push-review", help="查看指定推送预演的变更或回执")
     s.add_argument("project")
     s.add_argument("--preview-id", required=True)
+    s.add_argument("--status-only", action="store_true", help="只读审核状态和回执，跳过提交及文件差异")
+    s.add_argument("--wait", type=float, default=0, help="阻塞等待审核结果或冲突变化的最长秒数（0-120）")
+    s = sp.add_parser("sync", help="将远端提交整合到指定本地分支，支持快进、变基和合并")
+    s.add_argument("project")
+    s.add_argument("-b", "--branch", help="本地分支，默认当前分支")
+    s.add_argument("--remote", help="Git 远端名称")
+    s.add_argument("--from", dest="from_branch", help="要整合的远端分支，默认与本地分支同名")
+    s.add_argument("--expect-sha", help="只整合恢复回执中指定的本地提交")
+    s.add_argument("--expect-destination", help="核对恢复回执中记录的推送目标指纹")
+    s.add_argument("--strategy", choices=["rebase", "merge"], default="rebase", help="整合方式：rebase（默认）或 merge")
     s = sp.add_parser("check", help="静态/语法检查")
     s.add_argument("project")
     s.add_argument("--no-command", action="store_true")
@@ -137,8 +156,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("projects", nargs="*", help="限定项目；省略则按 --group/--tag，再省略则全部")
     s.add_argument("--group")
     s.add_argument("--tag", action="append", default=[])
-    s.add_argument("--regex", action="store_true", help="按扩展正则匹配（默认按字面）")
+    s.add_argument("--regex", action="store_true", help="按 Python 正则匹配（默认按字面）")
     s.add_argument("--case", action="store_true", help="区分大小写")
+    s.add_argument("--word", action="store_true", help="只匹配完整词或标识符")
     s.add_argument("--glob", action="append", default=[], help="文件通配，如 *.py，可重复")
     s.add_argument("--max", type=int, default=50, help="每个项目最多显示的行数")
     s = sp.add_parser("overview", help="所有项目的分支、改动、领先/落后与最近提交")
@@ -197,7 +217,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if a.cmd == "desktop":
             from hub.desktop import main as desktop
-            desktop(a.port)
+            desktop(a.port, a.fragment)
         elif a.cmd == "install-shortcuts":
             from hub.desktop import install_shortcuts
             made = install_shortcuts()
@@ -220,8 +240,9 @@ def main(argv: list[str] | None = None) -> int:
                     for p in sorted(ps, key=lambda p: (p["group"], p["id"]))]
             out(ps, j, "\n".join(rows) or "（没有项目）")
         elif a.cmd == "find":
-            matches = core.search_projects(" ".join(a.keywords), a.group, a.tag, a.kind, a.missing)
+            matches = core.search_projects(" ".join(a.keywords), a.group, a.tag, a.kind, a.missing, fuzzy=not a.strict)
             rows = [f"[{p['groupName']}] {p['ref']}  {p['name']}  {p['path']}"
+                    + ("  [近似匹配]" if p.get("fuzzy") else "")
                     + ("  [目录缺失]" if not p["exists"] else "")
                     + ("  #" + " #".join(p["tags"]) if p["tags"] else "") for p in matches]
             out(matches, j, "\n".join(rows) or "没有匹配的项目")
@@ -279,11 +300,18 @@ def main(argv: list[str] | None = None) -> int:
                 out(info, j, f"分支 {info['branch']} @ {info['head']}\n{ch}")
         elif a.cmd == "commit":
             p = core.find_project(a.project)
-            r = core.commit_to_branch(p["path"], a.branch, a.message, a.files or None, a.base,
-                                      a.author, a.allow_empty)
-            out(r, j, f"已提交到 {r['branch']}{'（新建分支）' if r['created'] else ''}：{r['sha'][:10]}")
+            r = board.commit(p, a.branch, a.message, a.files or None, a.base, a.author, a.allow_empty, goal=a.goal)
+            out(r, j, f"已提交到 {r['branch']}：{r['sha']}\n{r['board']['message']}\n{r['board']['path']}")
+        elif a.cmd == "board":
+            p = core.find_project(a.project)
+            if a.commit:
+                board.record(p, a.commit, a.goal)
+            elif a.goal:
+                raise core.HubError("补记目标时请传入 --commit。")
+            out(board.read(p), j)
         elif a.cmd == "push":
-            r = core.push_project(core.find_project(a.project), a.branch, a.remote, a.to, a.dry_run, a.preview_id)
+            r = core.push_project(core.find_project(a.project), a.branch, a.remote, a.to, a.dry_run, a.preview_id,
+                                  expected_sha=a.expect_sha, expected_destination=a.expect_destination)
             action = "预演成功" if r["dryRun"] else "推送成功"
             status = ""
             if r["upToDate"]:
@@ -293,11 +321,32 @@ def main(argv: list[str] | None = None) -> int:
                 status = "（本次没有重新推送）"
             addresses = ("\n" + core.format_destinations(r["destinations"]) if r.get("destinations")
                          else "、".join(r["pushUrls"]))
+            extra = ""
+            if r["dryRun"]:
+                pf = r.get("preflight") or {}
+                ranges = []
+                for comparison in pf.get("comparisons", [pf]):
+                    label = "、".join(comparison.get("destinations", [])) or "待推范围"
+                    if "commitCount" in comparison:
+                        ranges.append(f"\n{label}：{comparison['commitCount']} 个提交，{comparison['fileCount']} 个变更文件")
+                    elif comparison.get("error"):
+                        ranges.append(f"\n{label}：无法读取变更范围，{comparison['error']}")
+                stats = "".join(ranges)
+                dirty = (f"\n⚠ 注意：工作区仍有 {pf['uncommittedCount']} 个未提交改动未包含在本次推送中"
+                         if pf.get("uncommittedCount") else "")
+                auth = pf.get("authorization") or {}
+                grant = (f"\n权限提示：{auth['reason']}" if auth.get("agentPushAllowed") is False and auth.get("reason") else "")
+                link = r.get("reviewUrl") or f'桌面未运行。使用 desktop --open "{r["reviewFragment"]}" 打开此编号。'
+                extra = f"{stats}{dirty}{grant}\n预演编号：{r['previewId']}\n审核入口：{link}"
             out(r, j, f"{action}：{r['branch']} → {r['remote']}/{r['target']}  {r['sha'][:12]}"
-                + status + "\n推送地址：" + addresses
-                + (f"\n预演编号：{r['previewId']}\n在 Hub 服务地址后打开 {r['reviewFragment']}" if r["dryRun"] else ""))
+                + status + "\n推送地址：" + addresses + extra)
         elif a.cmd == "push-review":
-            out(push_review.read(core.find_project(a.project), a.preview_id), j)
+            out(push_review.read(core.find_project(a.project), a.preview_id, status_only=a.status_only,
+                                 wait_seconds=a.wait), j)
+        elif a.cmd == "sync":
+            r = core.sync_branch(core.find_project(a.project), a.branch, a.remote, a.from_branch, strategy=a.strategy,
+                                 expected_sha=a.expect_sha, expected_destination=a.expect_destination)
+            out(r, j, r["message"])
         elif a.cmd == "check":
             p = core.find_project(a.project)
             r = core.full_check(p, with_command=not a.no_command)
@@ -316,8 +365,10 @@ def main(argv: list[str] | None = None) -> int:
             out(p, j, f"{p['id']}.{a.field} = {a.value}")
         elif a.cmd == "grep":
             from hub import search
-            r = search.grep(a.pattern, a.projects or None, a.group, a.tag, a.regex, not a.case, a.glob, a.max)
-            lines = [f"{r['total']} 处匹配，{r['matched']}/{r['projects']} 个项目，用时 {r['seconds']}s"]
+            r = search.grep(a.pattern, a.projects or None, a.group, a.tag, a.regex, not a.case, a.glob, a.max,
+                            whole_word=a.word)
+            lower_bound = "至少 " if any(item["truncated"] for item in r["results"]) else ""
+            lines = [f"{lower_bound}{r['total']} 行匹配，{r['matched']}/{r['projects']} 个项目，用时 {r['seconds']}s"]
             for res in r["results"]:
                 lines.append(f"\n[{res['id']}] {res['path']}" + (f"  错误：{res['error']}" if res.get("error") else ""))
                 lines += [f"  {h['file']}:{h['line']}: {h['text']}" for h in res["hits"]]
@@ -333,6 +384,8 @@ def main(argv: list[str] | None = None) -> int:
             for p in r["projects"]:
                 if not p["exists"]:
                     state = "目录不存在"
+                elif p.get("statusError"):
+                    state = p["statusError"]
                 elif not p["git"]:
                     state = "非 git"
                 else:
@@ -392,7 +445,9 @@ def main(argv: list[str] | None = None) -> int:
             out(r, j, "Claude Code：\n  " + r["claude"] + "\n\nCodex（~/.codex/config.toml）：\n" + r["codex"]
                 + "\n\n通用 JSON：\n" + r["json"])
     except core.HubError as e:
-        out({"error": str(e), **e.details}, j, f"错误：{e}")
+        conflict = e.details.get("conflict")
+        text = f"错误：{e}" + ("\n" + push_conflict.describe(conflict) if conflict else "")
+        out({"error": str(e), **e.details}, j, text)
         return 2
     return 0
 

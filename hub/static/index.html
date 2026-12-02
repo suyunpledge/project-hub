@@ -3,6 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#070b18">
 <title>Project Hub · 本机项目仓库</title>
 <link rel="stylesheet" href="/style.css">
 <link rel="icon" href="/icon.png">
@@ -43,6 +45,10 @@
   <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
   <symbol id="i-chev" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
   <symbol id="i-save" viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/></symbol>
+  <symbol id="i-board" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 9h8M8 13h5"/></symbol>
+  <symbol id="i-sync" viewBox="0 0 24 24"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></symbol>
+  <symbol id="i-sparkles" viewBox="0 0 24 24"><path d="m12 3 1.9 5.8L20 10.8l-6.1 1.9L12 18.5l-1.9-5.8L4 10.8l6.1-2z"/><path d="M19 3v4M17 5h4M5 17v4M3 19h4"/></symbol>
 </svg>
 
 <canvas id="starfield" class="starfield" aria-hidden="true"></canvas>
@@ -51,7 +57,8 @@
 <aside id="sidebar">
   <div class="brand">
     <img src="/icon.png" alt="" class="brand-logo">
-    <div><div class="brand-name">Project Hub</div><div class="brand-sub">本机项目仓库</div></div>
+    <div class="brand-text"><div class="brand-name">Project Hub</div><div class="brand-sub">本机项目与 Agent 协作中枢</div></div>
+    <button id="btn-fx" class="ghost icon-only sm-icon" title="切换星空背景动效"><svg class="ico sm"><use href="#i-sparkles"/></svg></button>
   </div>
   <button id="btn-palette" class="palette-btn" title="搜索项目与代码（Ctrl K）"><svg class="ico"><use href="#i-search"/></svg><span>搜索项目与代码…</span><kbd>Ctrl K</kbd></button>
   <div class="filter-row">
@@ -80,8 +87,10 @@
     </div>
   </div>
 </aside>
+<div id="sidebar-resizer" class="sidebar-resizer" title="拖动调整侧栏宽度（双击恢复默认）"></div>
 
 <main id="main">
+  <div id="agent-push-banner" class="agent-push-banner" hidden role="region" aria-label="Agent 推送待审核通知"></div>
   <section id="empty" class="empty" hidden>
     <div class="hero">
       <img src="/icon.png" alt="" class="hero-logo">
@@ -118,11 +127,12 @@
         <div id="p-avatar" class="avatar big"></div>
         <div class="title-text">
           <div class="title-line"><h2 id="p-name"></h2><span id="p-group" class="group-chip"></span><span id="p-kinds"></span><span id="p-tags" class="tag-row"></span></div>
-          <div class="sub-row"><span id="p-desc" class="desc" hidden></span><svg class="ico sm"><use href="#i-folder"/></svg><code id="p-path"></code></div>
+          <div class="sub-row"><span id="p-desc" class="desc" hidden></span><svg class="ico sm"><use href="#i-folder"/></svg><code id="p-path" class="copy-path" title="点击复制项目目录路径"></code></div>
         </div>
         <span class="spacer"></span>
         <div class="actions">
           <button id="btn-pin" class="ghost icon-only pin" title="置顶"><svg class="ico"><use href="#i-star"/></svg></button>
+          <button id="btn-sync" class="ghost" hidden title="将跟踪的上游分支变基整合到当前分支"><svg class="ico"><use href="#i-sync"/></svg><span>同步上游</span></button>
           <button id="btn-publish" class="ghost gh" hidden><svg class="ico"><use href="#i-github"/></svg><span>发布到 GitHub</span></button>
           <button data-open="vscode" class="primary"><svg class="ico"><use href="#i-vscode"/></svg>VS Code</button>
           <button data-open="explorer" class="ghost" title="资源管理器"><svg class="ico"><use href="#i-folder"/></svg>资源管理器</button>
@@ -143,7 +153,8 @@
       <button data-tab="source" class="active"><svg class="ico"><use href="#i-code"/></svg>源码</button>
       <button data-tab="changes"><svg class="ico"><use href="#i-diff"/></svg>变更 <b id="cnt-changes"></b></button>
       <button data-tab="history"><svg class="ico"><use href="#i-history"/></svg>历史</button>
-      <button data-tab="push"><svg class="ico"><use href="#i-branch"/></svg>推送审核</button>
+      <button data-tab="push"><svg class="ico"><use href="#i-shield"/></svg>推送审核 <b id="cnt-push"></b></button>
+      <button data-tab="board"><svg class="ico"><use href="#i-board"/></svg>协作留言 <b id="cnt-board"></b></button>
       <button data-tab="run"><svg class="ico"><use href="#i-play"/></svg>运行 <b id="cnt-run"></b></button>
       <button data-tab="problems"><svg class="ico"><use href="#i-alert"/></svg>问题 <b id="cnt-problems"></b></button>
     </div>
@@ -177,6 +188,7 @@
       <div class="split">
         <div class="pane-left">
           <div class="pane-tools"><label class="check"><input type="checkbox" id="chg-all" checked> 全选</label>
+            <span id="chg-sel-count" class="muted small"></span>
             <span class="spacer"></span><button id="btn-refresh-chg" class="ghost small"><svg class="ico"><use href="#i-refresh"/></svg>刷新</button></div>
           <div id="chg-list" class="list"></div>
           <form id="commit-form" class="commit-form">
@@ -185,6 +197,7 @@
               <datalist id="branch-list"></datalist>
             </label>
             <p class="hint" id="cm-hint"></p>
+            <input id="cm-goal" placeholder="改动目标（选填，同步记入协作留言板）">
             <textarea id="cm-msg" rows="3" placeholder="提交说明" required></textarea>
             <button type="submit" class="primary"><svg class="ico"><use href="#i-commit"/></svg>提交所选文件</button>
           </form>
@@ -205,10 +218,30 @@
     </div>
 
     <div class="tab" id="tab-push" hidden>
-      <div class="pane-tools"><strong>推送审核</strong><span class="spacer"></span>
-        <button id="review-copy" class="ghost small" hidden>复制审核链接</button>
-        <button id="review-refresh" class="ghost small">刷新审核状态</button></div>
-      <div class="review-body" id="review-body" aria-live="polite"></div>
+      <div class="pane-tools review-toolbar">
+        <div class="toolbar-title"><svg class="ico"><use href="#i-shield"/></svg><strong>推送审核与发布把关</strong></div>
+        <span class="spacer"></span>
+        <div class="review-lookup-wrap">
+          <input id="review-lookup" class="small-input" placeholder="粘贴预演编号或 #锚点查询…" autocomplete="off">
+          <button id="review-lookup-btn" class="ghost small">定位</button>
+        </div>
+        <button id="review-copy" class="ghost small" hidden><svg class="ico sm"><use href="#i-copy"/></svg>复制审核链接</button>
+        <button id="review-refresh" class="ghost small"><svg class="ico sm"><use href="#i-refresh"/></svg>刷新状态</button>
+      </div>
+      <div class="review-scroll">
+        <div class="review-body" id="review-body" aria-live="polite"></div>
+        <div class="review-history" id="review-history"></div>
+      </div>
+    </div>
+
+    <div class="tab" id="tab-board" hidden>
+      <div class="pane-tools review-toolbar">
+        <div class="toolbar-title"><svg class="ico"><use href="#i-board"/></svg><strong>Agent 协作留言板</strong><span class="muted small">记录每次提交的目标意图与改动文件范围</span></div>
+        <span class="spacer"></span>
+        <button id="board-copy-path" class="ghost small" hidden><svg class="ico sm"><use href="#i-copy"/></svg>复制文件路径</button>
+        <button id="board-refresh" class="ghost small"><svg class="ico sm"><use href="#i-refresh"/></svg>刷新</button>
+      </div>
+      <div class="board-body" id="board-body"></div>
     </div>
 
     <div class="tab" id="tab-run" hidden>
@@ -220,7 +253,10 @@
       </div>
       <div id="run-problems" class="problems compact"></div>
       <div class="console-wrap">
-        <div class="console-head"><i></i><i></i><i></i><span>输出</span></div>
+        <div class="console-head"><i></i><i></i><i></i><span>终端实时输出</span><span class="spacer"></span>
+          <button id="btn-copy-log" type="button" class="ghost small"><svg class="ico sm"><use href="#i-copy"/></svg>复制输出</button>
+          <button id="btn-clear-log" type="button" class="ghost small">清空显示</button>
+        </div>
         <pre id="console" class="console"></pre>
       </div>
     </div>
@@ -238,16 +274,17 @@
   </section>
 </main>
 
-<dialog id="dlg"><form method="dialog" id="dlg-form"><h3 id="dlg-title"></h3><div id="dlg-body"></div>
-  <menu><button value="cancel" class="ghost" formnovalidate>取消</button><button value="ok" id="dlg-ok" class="primary">确定</button></menu></form></dialog>
+<dialog id="dlg"><form method="dialog" id="dlg-form"><div class="dlg-head"><h3 id="dlg-title"></h3><button type="button" data-dlg-cancel class="ghost icon-only sm-icon" title="关闭"><svg class="ico sm"><use href="#i-x"/></svg></button></div><div id="dlg-body"></div>
+  <menu><button type="button" data-dlg-cancel class="ghost">取消</button><button value="ok" id="dlg-ok" class="primary">确定</button></menu></form></dialog>
 <div id="palette" class="palette" hidden>
   <div class="palette-box" role="dialog" aria-label="搜索项目与代码">
     <label class="palette-input"><svg class="ico"><use href="#i-search"/></svg>
-      <input id="pal-q" placeholder="项目名、标签、备注…  回车或 Tab 切到代码搜索" autocomplete="off">
+      <input id="pal-q" placeholder="项目名、标签、备注…  Tab 切换到代码搜索" autocomplete="off">
       <span class="pal-mode" id="pal-mode">项目</span></label>
     <div class="pal-opts" id="pal-opts" hidden>
       <label><input type="checkbox" id="pal-regex"> 正则</label>
       <label><input type="checkbox" id="pal-case"> 区分大小写</label>
+      <label><input type="checkbox" id="pal-word"> 整词</label>
       <input id="pal-glob" placeholder="文件筛选，如 *.py">
       <span class="muted" id="pal-stat"></span>
     </div>

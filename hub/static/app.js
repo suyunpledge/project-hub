@@ -66,29 +66,110 @@ const PLACEHOLDER = `<div class="placeholder"><div>${ico("code")}<div>从左侧�
 
 /* ------------------------------------------------------------ sidebar */
 
+const dismissedPushPreviews = new Set();
 let registryRequest = 0, appliedRegistry = 0;
-async function loadRegistry() {
+let sidebarTimer, sidebarVersion = 0, sidebarIds = [], sidebarTag = null, sidebarNotice = "";
+async function loadRegistry(showHome = true) {
   const request = ++registryRequest;
   const reg = await api("registry");
   if (request < appliedRegistry) return;
   appliedRegistry = request;
   if (JSON.stringify(S.reg) !== JSON.stringify(reg)) {
     S.reg = reg;
-    renderSidebar();
-    if (S.proj) renderProjectGroup();
+    if ($("#search").value.trim()) filterSidebar(sidebarTag);
+    else renderSidebar();
+    if (S.proj) {
+      renderProjectGroup();
+      updateProjectPushBadge();
+    }
   }
-  showLanding();
+  renderPushBanner();
+  if (showHome) showLanding();
+}
+
+function updateProjectPushBadge() {
+  const badge = $("#cnt-push");
+  if (!badge) return;
+  const pending = S.reg.projects.find((x) => x.id === S.pid)?.pendingPush;
+  if (!pending) {
+    badge.textContent = "";
+    badge.className = "";
+    return;
+  }
+  badge.textContent = pending.status === "stale" ? "冲突" : pending.status === "reconcile" ? "待核实" : "待审";
+  badge.className = pending.status === "stale" ? "err" : pending.status === "reconcile" ? "warn-pill" : "push-pill";
+}
+
+function renderPushBanner() {
+  const box = $("#agent-push-banner");
+  if (!box) return;
+  const pendingProjects = S.reg.projects.filter((p) => {
+    const pp = p.pendingPush;
+    if (!pp || dismissedPushPreviews.has(pp.previewId)) return false;
+    if (S.pid === p.id && S.tab === "push" && reviewToken === pp.previewId) return false;
+    return true;
+  });
+  if (!pendingProjects.length) {
+    box.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  const first = pendingProjects[0];
+  const pp = first.pendingPush;
+  const badgeLabel = pp.status === "stale" ? "⚠ 推送预演冲突" : pp.status === "reconcile" ? "⏳ 推送结果待核实" : "🤖 Agent 请求推送审核";
+  const more = pendingProjects.length > 1 ? ` <span class="muted small">（另有 ${pendingProjects.length - 1} 个项目待审）</span>` : "";
+  box.hidden = false;
+  box.innerHTML = `<span class="apb-badge">${badgeLabel}</span>` +
+    `<div class="apb-text"><b>${esc(first.name)}</b> · <code>${esc(pp.branch)} → ${esc(pp.remote)}/${esc(pp.target)}</code> · <span class="sha">${esc(pp.sha.slice(0, 8))}</span>${more}</div>` +
+    `<button type="button" class="small primary" data-apb-open>立即审核</button>` +
+    `<button type="button" class="ghost small icon-only sm-icon" data-apb-dismiss title="忽略此条通知">${ico("x", "sm")}</button>`;
+  box.querySelector("[data-apb-open]").onclick = guard(async () => {
+    const hash = `#${encodeURIComponent(first.id)}:push:${pp.previewId}`;
+    if (location.hash === hash) await openFromHash();
+    else location.hash = hash;
+  });
+  box.querySelector("[data-apb-dismiss]").onclick = () => {
+    dismissedPushPreviews.add(pp.previewId);
+    renderPushBanner();
+  };
+}
+
+function filterSidebar(tag = null) {
+  const q = $("#search").value.trim();
+  const version = ++sidebarVersion;
+  clearTimeout(sidebarTimer);
+  sidebarTag = tag;
+  sidebarIds = [];
+  sidebarNotice = q ? "正在筛选…" : "";
+  renderSidebar();
+  if (!q) return;
+  sidebarTimer = setTimeout(async () => {
+    try {
+      const ids = await api("search?" + qs({q: tag ? "" : q, tag, view: "ids"}));
+      if (version !== sidebarVersion) return;
+      sidebarIds = ids;
+      sidebarNotice = "没有匹配的项目";
+    } catch (error) {
+      if (version !== sidebarVersion) return;
+      sidebarNotice = error.message;
+    }
+    renderSidebar();
+  }, 100);
 }
 
 function renderSidebar() {
-  const q = $("#search").value.trim().toLowerCase();
+  const q = $("#search").value.trim();
   const nav = $("#groups");
-  const words = q.split(/\s+/).filter(Boolean);
-  const hay = (p) => [p.name, p.path, p.description || "", ...(p.tags || [])].join("\n").toLowerCase();
-  const matching = S.reg.projects.filter((p) => words.every((w) => hay(p).includes(w)));
-  nav.innerHTML = "";
+  const projects = new Map(S.reg.projects.map((p) => [p.id, p]));
+  const matching = q ? sidebarIds.map((id) => projects.get(id)).filter(Boolean) : S.reg.projects;
+  const byGroup = new Map();
+  for (const p of matching) {
+    if (!byGroup.has(p.group)) byGroup.set(p.group, []);
+    byGroup.get(p.group).push(p);
+  }
+  const fragment = document.createDocumentFragment();
   for (const g of S.reg.groups) {
-    const ps = matching.filter((p) => p.group === g.id);
+    const ps = byGroup.get(g.id) || [];
     if (q && !ps.length) continue;  // while searching, only groups with hits
     if (g.id === "default" && !ps.length) continue;
     const el = h("div", { className: "group" + (S.collapsed.has(g.id) && !q ? " collapsed" : "") });
@@ -118,13 +199,15 @@ function renderSidebar() {
       } finally { await loadRegistry(); }
     });
     const list = h("div", { className: "projects" });
-    for (const p of [...ps].sort((x, y) => (y.pinned ? 1 : 0) - (x.pinned ? 1 : 0))) {
+    if (!q) ps.sort((x, y) => (y.pinned ? 1 : 0) - (x.pinned ? 1 : 0));
+    for (const p of ps) {
       const it = h("button", { type: "button", className: "proj-item" + (p.id === S.pid ? " active" : "") +
         (SEL.has(p.id) ? " selected" : ""), draggable: true, title: p.path + "\nCtrl/Shift+点击可多选" },
         `${avatar(p)}<span class="nm-wrap"><span class="nm">${p.pinned ? '<svg class="ico pin-mark"><use href="#i-star"/></svg>' : ""}${esc(p.name)}</span>` +
         ((p.tags || []).length ? `<span class="tags">${p.tags.slice(0, 2).map((t) => tagChip(t, true)).join("")}` +
           (p.tags.length > 2 ? `<span class="more">+${p.tags.length - 2}</span>` : "") + "</span>" : "") +
         `</span><span class="st">` +
+        (p.pendingPush ? `<i class="badge-dot ${p.pendingPush.status === "pending" ? "push" : "push-warn"}" title="${p.pendingPush.status === "stale" ? "推送预演有冲突" : "有待审核的 Agent 推送"}"></i>` : "") +
         (p.running ? `<i class="badge-dot run" title="运行中"></i>` : "") +
         (p.watching ? `<i class="badge-dot watch" title="实时检查中"></i>` : "") +
         (!p.exists ? `<i class="badge-dot missing" title="目录不存在"></i>` : "") + "</span>");
@@ -138,10 +221,11 @@ function renderSidebar() {
       list.append(it);
     }
     el.append(head, list);
-    nav.append(el);
+    fragment.append(el);
   }
   const ps = S.reg.projects;
-  if (q && !nav.childElementCount) nav.append(h("div", { className: "note muted", textContent: "没有匹配的项目" }));
+  if (q && !fragment.childElementCount) fragment.append(h("div", { className: "note muted", textContent: sidebarNotice }));
+  nav.replaceChildren(fragment);
   const nGroups = S.reg.groups.filter((g) => g.id !== "default").length;
   $("#side-stats").innerHTML = `<span><b>${ps.length}</b>项目</span><span><b>${nGroups}</b>分组</span>` +
     `<span><b style="color:var(--ok)">${ps.filter((p) => p.running).length}</b>运行中</span>`;
@@ -170,10 +254,16 @@ async function selectProject(pid, keepTab = false) {
   if (!keepTab) location.hash = pid;
   S.openFile = null; S.fileRef = ""; S.expanded = Object.create(null); S.chgSel = null; S.unchecked = new Set();
   resetViewer();
-  S.proj = null; S.files = []; S.problems = [];
+  S.proj = null; S.files = []; S.problems = []; S.boardBySha = new Map();
+  S.boardEntries = []; S.boardPath = ""; S.boardError = "";
+  $("#board-copy-path").hidden = true;
+  $("#board-body").textContent = "正在读取留言板…";
+  $("#review-history").replaceChildren();
   resetActivity(); $("#tree").replaceChildren();
-  $("#cm-branch").value = ""; $("#cm-msg").value = ""; $("#src-filter").value = "";
+  $("#cm-branch").value = ""; $("#cm-msg").value = ""; if ($("#cm-goal")) $("#cm-goal").value = ""; $("#src-filter").value = "";
   $("#hist-detail").replaceChildren();
+  if ($("#cnt-push")) { $("#cnt-push").textContent = ""; $("#cnt-push").className = ""; }
+  if ($("#cnt-board")) $("#cnt-board").textContent = "";
   $("#empty").hidden = true; $("#home").hidden = true; $("#project").hidden = true;
   renderSidebar();
   try { await refreshProject(); }
@@ -184,6 +274,7 @@ async function selectProject(pid, keepTab = false) {
   }
   if (S.pid !== pid) return;
   $("#project").hidden = false;
+  refreshBoardSummary(pid);
   if (!keepTab && !["run", "problems"].includes(S.tab)) switchTab("source");
   pollRun(); pollProblems();
   await loadFiles();
@@ -197,10 +288,13 @@ function renderProjectGroup() {
   $("#p-group").style.setProperty("--gc", group.color);
 }
 
+let projectRequest = 0, appliedProject = 0;
 async function refreshProject() {
   const pid = S.pid;
+  const request = ++projectRequest;
   const p = await api(`projects/${pid}`);
-  if (pid !== S.pid) return;
+  if (pid !== S.pid || request < appliedProject) return;
+  appliedProject = request;
   S.proj = p;
   $("#p-name").textContent = p.name;
   $("#p-path").textContent = p.path;
@@ -217,7 +311,7 @@ async function refreshProject() {
   $("#cnt-changes").textContent = gi.git && gi.changes.length ? gi.changes.length : "";
   const refs = gi.git ? gi.branches.map((b) => b.name) : [];
   $("#src-ref").innerHTML = `<option value="">工作区</option>` + refs.map((r) => `<option value="${esc(r)}">⑂ ${esc(r)}</option>`).join("");
-  $("#src-ref").value = S.fileRef;
+  selectRevision($("#src-ref"), S.fileRef);
   $("#hist-ref").innerHTML = refs.map((r) => `<option ${r === gi.branch ? "selected" : ""}>${esc(r)}</option>`).join("");
   $("#branch-list").innerHTML = refs.map((r) => `<option value="${esc(r)}">`).join("");
   if (!$("#run-cmd").dataset.touched || $("#run-cmd").dataset.pid !== S.pid) { $("#run-cmd").value = p.run || ""; $("#run-cmd").dataset.pid = S.pid; delete $("#run-cmd").dataset.touched; }
@@ -270,13 +364,15 @@ $("#p-stats").onchange = guard(async (ev) => {
   finally { await refreshProject(); await loadFiles(); }
 });
 
-function switchTab(tab, previewId = null) {
+function switchTab(tab, token = null) {
   S.tab = tab;
   $$("#tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
   $$(".tab").forEach((t) => (t.hidden = t.id !== "tab-" + tab));
+  renderPushBanner();
   if (tab === "changes") renderChanges();
-  if (tab === "history") loadHistory();
-  if (tab === "push") loadPushReview(previewId);
+  if (tab === "history") loadHistory(token);
+  if (tab === "push") loadPushReview(token);
+  if (tab === "board") loadBoard();
   if (tab === "problems") renderProblems();
 }
 
@@ -288,6 +384,30 @@ async function loadFiles() {
   if (pid !== S.pid || ref !== S.fileRef) return;
   S.files = files;
   renderTree();
+}
+
+function selectRevision(select, ref) {
+  if (ref && !Array.from(select.options).some((o) => o.value === ref)) {
+    select.add(new Option(`提交 ${ref.slice(0, 12)}`, ref));
+  }
+  select.value = ref;
+}
+
+async function openReviewedFile(path, ref, line = null) {
+  if (!canLeaveFile()) return;
+  const pid = S.pid;
+  resetViewer();
+  history.replaceState(null, "", `#${encodeURIComponent(pid)}:source`);
+  switchTab("source");
+  if (S.fileRef !== ref) {
+    S.fileRef = ref;
+    selectRevision($("#src-ref"), ref);
+    S.files = [];
+    renderTree();
+    await Promise.all([loadFiles(), openFile(path, line)]);
+    return;
+  }
+  if (S.pid === pid && S.tab === "source" && S.fileRef === ref) await openFile(path, line);
 }
 
 function buildTree(files) {
@@ -337,7 +457,7 @@ function renderTree() {
   tree.append(frag);
 }
 
-const openFile = guard(async (path, line = null) => {
+const openFile = guard(async (path, line = null, searchText = null) => {
   if (!canLeaveFile()) return;
   resetViewer();
   const pid = S.pid, ref = S.fileRef;
@@ -346,7 +466,23 @@ const openFile = guard(async (path, line = null) => {
   const parts = path.split("/");
   for (let i = 1; i < parts.length; i++) S.expanded[parts.slice(0, i).join("/")] = true;
   renderTree();
-  const f = await api(`projects/${pid}/file?` + qs({ path, ref }));
+  let f;
+  try { f = await api(`projects/${pid}/file?` + qs({ path, ref })); }
+  catch (error) {
+    if (S.pid !== pid || S.fileRef !== ref || S.openFile !== path) return;
+    $("#file-name").textContent = path;
+    const viewer = $("#viewer");
+    viewer.replaceChildren(h("p", {className: "review-notice", textContent: error.message}));
+    if (/^[0-9a-f]{40,64}$/.test(ref)) {
+      const details = h("button", {className: "ghost small", textContent: "查看此提交的文件差异"});
+      details.onclick = () => {
+        history.replaceState(null, "", `#${encodeURIComponent(pid)}:history`);
+        switchTab("history", ref);
+      };
+      viewer.append(details);
+    }
+    return;
+  }
   if (S.pid !== pid || S.fileRef !== ref || S.openFile !== path || S.editing) return;
   $("#file-name").textContent = (S.fileRef ? `[${S.fileRef}] ` : "") + path;
   $("#file-name").classList.remove("muted");
@@ -358,7 +494,11 @@ const openFile = guard(async (path, line = null) => {
   $("#btn-file-preview").hidden = !!ref || !/\.html?$/i.test(path) || f.binary;
   const v = $("#viewer");
   if (f.binary) { v.innerHTML = `<div class="note">二进制文件（${f.size} 字节）</div>`; return; }
-  if (f.tooLarge) { v.innerHTML = `<div class="note">文件过大（${(f.size / 1048576).toFixed(1)} MB），请在 VS Code 中打开</div>`; return; }
+  if (f.tooLarge) {
+    v.replaceChildren(h("div", {className: "note", textContent: `文件大小 ${(f.size / 1048576).toFixed(1)} MB，完整内容可在 VS Code 中打开。`}));
+    if (searchText !== null) v.append(h("pre", {textContent: `搜索时的第 ${line} 行\n${searchText}`}));
+    return;
+  }
   S.fileContent = f.content;
   S.fileVersion = f.version;
   if (!ref && f.editable === false) toast("此文件含混合换行或无法识别的编码，请在 VS Code 中编辑");
@@ -366,6 +506,7 @@ const openFile = guard(async (path, line = null) => {
 });
 
 function renderCode(el, text, path, line) {
+  text = text.replace(/\r\n?/g, "\n");
   const probLines = new Map(S.problems.filter((p) => p.file === path).map((p) => [p.line, p]));
   const lines = text.length < 400000 ? highlight(text, path) : text.split("\n").map(esc);
   el.innerHTML = "<table>" + lines.map((l, i) => {
@@ -455,6 +596,7 @@ function syncSelectAll(changes) {
   toggle.checked = count > 0 && count === changes.length;
   toggle.indeterminate = count > 0 && count < changes.length;
   toggle.disabled = !changes.length;
+  if ($("#chg-sel-count")) $("#chg-sel-count").textContent = changes.length ? `已选 ${count}/${changes.length}` : "";
 }
 
 function updateCommitHint() {
@@ -484,34 +626,60 @@ function renderDiff(diff) {
   }).join("\n") + "</pre>";
 }
 
-/* ------------------------------------------------------------ push review */
+/* ------------------------------------------------------------ push review & agent board */
 
-let reviewSequence = 0, reviewToken = null;
+let reviewSequence = 0, reviewToken = null, reviewCountdownTimer = 0;
 const activeReviews = new Set();
 const reviewBody = $("#review-body");
-const reviewActions = {skip: "跳过（已是目标提交）", update: "更新分支", create: "新建分支"};
+const reviewHistoryBox = $("#review-history");
+const reviewActions = {skip: "已是目标提交 · 跳过", update: "快进更新分支", create: "新建远端分支"};
 const reviewStates = {
-  empty: "这个项目没有待审核的预演。请先让 Agent 预演推送，再刷新此页。",
-  expired: "此预演已过期。请重新预演，再打开新编号。",
-  superseded: "此预演已被替代，现仅供查阅。",
-  pushed: "此预演已完成推送。",
-  declined: "审核人已退回此预演。",
+  empty: "当前项目没有待审核的 Agent 推送预演。",
+  expired: "此预演已超过 30 分钟有效期，请让 Agent 重新预演。",
+  stale: "此预演的本地或远端条件已变化，请核对下方冲突详情并重新预演。",
+  superseded: "此预演已被更新的预演替代，现仅供历史查阅。",
+  pushed: "此预演已完成远端推送。",
+  declined: "审核人已退回此预演，Agent 可读取退回意见后重新提交。",
 };
+const reviewStatusMeta = {
+  pending: ["待人工审核", "#a855f7", true],
+  reconcile: ["推送结果待核实", "#fbbf24", true],
+  pushed: ["已完成推送", "#34d399", false],
+  declined: ["已退回给 Agent", "#f87171", false],
+  stale: ["条件已变化 · 失效", "#f87171", false],
+  superseded: ["已被新预演替代", "#94a3b8", false],
+  expired: ["已过期", "#64748b", false],
+};
+const QUICK_DECLINE_NOTES = [
+  "请补充测试并通过检查后再推送",
+  "请先用 hub_sync 同步远端最新提交",
+  "推送目标分支或远端地址有误，请核对",
+  "请拆分无关改动，仅保留本次任务文件",
+];
 
 function comparisonHtml(review, comparison) {
   const rows = review.destinations.filter((row) => row.base === comparison.base);
-  const targets = rows.map((row) => `<li><code>${esc(row.url)}</code> · ${reviewActions[row.action]}</li>`).join("");
+  const targets = rows.map((row) =>
+    `<li class="rv-dest-row"><code>${esc(row.url)}</code><span class="rv-act-badge ${esc(row.action)}">${esc(reviewActions[row.action])}</span></li>`
+  ).join("");
   let content = "";
   if (comparison.error) content = `<p class="review-notice">${esc(comparison.error)}</p>`;
   else if (comparison.commitCount || comparison.fileCount) {
-    const commits = comparison.commits.map((c) => `<details data-sha="${esc(c.sha)}"><summary><code>${esc(c.short)}</code> ${esc(c.subject)} · ${esc(c.author)}</summary><div class="diff"></div></details>`).join("");
-    const files = comparison.files.map((f) => `<li><code>${esc(f.path)}</code> · ${f.added === "-" ? "二进制文件" : `+${esc(f.added)} / −${esc(f.deleted)}`}</li>`).join("");
-    content = `<h4>${comparison.commitCount} 个提交 · ${comparison.fileCount} 个变更文件</h4>` +
-      commits + (comparison.commitCount > comparison.commits.length ? "<p>仅显示最近 30 个提交</p>" : "") +
-      `<details><summary>查看文件变更统计</summary><ul>${files}</ul></details>` +
-      (comparison.fileCount > comparison.files.length ? "<p>仅显示前 80 个文件</p>" : "");
+    const commits = comparison.commits.map((c) =>
+      `<details class="rv-commit" data-sha="${esc(c.sha)}"><summary>${ico("commit", "sm")}<code class="sha">${esc(c.short)}</code><span class="subj">${esc(c.subject)}</span><span class="who">${esc(c.author)} · ${esc(c.when || "")}</span></summary><div class="diff"></div></details>`
+    ).join("");
+    const files = comparison.files.map((f) => {
+      const stat = f.added === "-" ? `<span class="muted">二进制</span>` : `<span class="p">+${esc(f.added)}</span><span class="m">−${esc(f.deleted)}</span>`;
+      return `<li class="rv-file-row">${fileIcon(f.path.split("/").pop())}<button type="button" class="ghost small" data-rv-file="${esc(f.path)}" data-ref="${esc(f.revision || review.sha)}" title="查看预演中的文件版本">${esc(f.path)}</button><span class="rv-stat-num">${stat}</span></li>`;
+    }).join("");
+    content = `<div class="rv-sec-title" style="margin-top:14px">${ico("diff", "sm")}<span>待推送范围：${comparison.commitCount} 个提交 · ${comparison.fileCount} 个变更文件</span></div>` +
+      `<div class="rv-commit-list">${commits}</div>` +
+      (comparison.commitCount > comparison.commits.length ? `<p class="hint">仅显示最近 30 个提交</p>` : "") +
+      `<details class="rv-files-details"><summary>查看文件增删统计（${comparison.fileCount} 个文件）</summary><ul class="rv-files-list">${files}</ul></details>` +
+      (comparison.fileCount > comparison.files.length ? `<p class="hint">仅显示前 80 个文件</p>` : "");
   }
-  return `<section><strong>${comparison.base ? "预演时的远端提交 " + esc(comparison.base.slice(0, 12)) : "预演时目标分支尚不存在"}</strong><ul>${targets}</ul>${content}</section>`;
+  const baseTitle = comparison.base ? `远端基准提交 ${esc(comparison.base.slice(0, 12))}` : "目标分支尚不存在（首次创建）";
+  return `<section class="rv-card"><div class="rv-sec-title">${ico("branch", "sm")}<span>${baseTitle}</span></div><ul class="rv-dest-list">${targets}</ul>${content}</section>`;
 }
 
 function deliveryHtml(delivery, archived = false) {
@@ -521,70 +689,217 @@ function deliveryHtml(delivery, archived = false) {
   const items = delivery.destinations.map((row) => {
     const label = row.verifiedAfterDisconnect ? "断线后已核实收到" : labels[row.status];
     const previous = row.lastPushStatus === "not_attempted" && row.status !== "not_attempted" ? " · 上次未推送" : "";
-    return `<li><code>${esc(row.url)}</code> · ${esc(label)}${previous}</li>`;
+    return `<li class="rv-dest-row"><code>${esc(row.url)}</code><span class="rv-act-badge ${esc(row.status)}">${esc(label)}${previous}</span></li>`;
   }).join("");
   const title = archived ? "此预演被替代时的地址状态" : "各地址最近的推送或核对结果";
-  return `<section><h4>${title}</h4><ul>${items}</ul>` +
-    (!archived && delivery.hint ? `<p>${esc(delivery.hint)}</p>` : "") + "</section>";
+  return `<section class="rv-card"><div class="rv-sec-title">${ico("upload", "sm")}<span>${title}</span></div><ul class="rv-dest-list">${items}</ul>` +
+    (!archived && delivery.hint ? `<p class="hint" style="margin-top:8px">${esc(delivery.hint)}</p>` : "") + "</section>";
 }
 
-function previewLink(pid, token) {
+function previewLink(pid, token, label = null) {
   const hash = "#" + encodeURIComponent(pid) + ":push:" + encodeURIComponent(token);
-  return `<a href="${esc(hash)}"><code>${esc(token)}</code></a>`;
+  return `<a href="${esc(hash)}" class="rv-copy-chip">${esc(label || token.slice(0, 12) + "…")}</a>`;
+}
+
+function conflictCardHtml(conflict, branch, remote, target, allowSync) {
+  if (!conflict) return "";
+  const locs = [];
+  for (const l of conflict.locations || []) locs.push(l);
+  for (const l of conflict.local?.locations || []) locs.push(l);
+  for (const d of conflict.destinations || []) for (const l of d.locations || []) locs.push(l);
+  const uniqLocs = [];
+  const seen = new Set();
+  for (const l of locs) {
+    const k = JSON.stringify([l.worktree, l.revision, l.path, l.line]);
+    if (!seen.has(k) && uniqLocs.length < 16) { seen.add(k); uniqLocs.push(l); }
+  }
+  const canSync = conflict.code === "non_fast_forward" || (conflict.changes || []).includes("remote_tip");
+  return `<section class="rv-card rv-conflict"><div class="rv-sec-title" style="color:#fecaca">${ico("alert", "sm")}<span>推送冲突与变更定位</span>` +
+    (allowSync && canSync && branch && remote ? `<span class="spacer"></span><button type="button" class="small ghost" data-rv-sync data-branch="${esc(branch)}" data-remote="${esc(remote)}" data-target="${esc(target || branch)}">${ico("copy", "sm")}复制同步命令</button>` : "") +
+    `</div>` +
+    (conflict.message ? `<pre>${esc(conflict.message)}</pre>` : "") +
+    (uniqLocs.length ? `<div class="rv-loc-list">${uniqLocs.map((l) => {
+      const label = esc(l.path) + (l.line ? ":" + esc(l.line) : "");
+      const normalized = (s) => s.replaceAll("\\", "/").replace(/\/$/, "");
+      if (l.worktree && normalized(l.worktree) !== normalized(S.proj.path))
+        return `<code class="rv-loc-chip">${esc(l.worktree)}/${label}</code>`;
+      return `<button type="button" class="rv-loc-chip" data-loc-path="${esc(l.path)}" data-ref="${esc(l.revision || "")}" data-loc-line="${esc(l.line || 1)}">${label} · ${esc(l.revision?.slice(0, 10) || "工作区")}</button>`;
+    }).join("")}</div>` : "") +
+    `</section>`;
+}
+
+function reviewHeroHtml(pid, r) {
+  if (!r.sha) return "";
+  const [label, color, pulse] = reviewStatusMeta[r.status] || ["状态未知", "#94a3b8", false];
+  const goal = r.boardGoal || S.boardBySha?.get(r.sha)?.goal || "";
+  return `<section class="rv-card rv-hero" style="--rv-c:${color}">` +
+    `<div class="rv-top"><span class="rv-pill${pulse ? " pulse" : ""}">${esc(label)}</span>` +
+    (r.expiresAt && r.status === "pending" ? `<span class="rv-ttl" id="rv-ttl" data-exp="${r.expiresAt}"></span>` : "") +
+    `</div>` +
+    `<div class="rv-route"><span class="rv-branch">${ico("branch", "sm")} ${esc(r.branch)}</span><span class="rv-arrow">➔</span><span class="rv-branch target">${esc(r.remote)}/${esc(r.target)}</span></div>` +
+    `<div class="rv-meta-grid">` +
+    `<span class="rv-meta-item">提交 SHA <button type="button" class="rv-copy-chip" data-copy-val="${esc(r.sha)}" title="点击复制完整提交 SHA">${esc(r.sha.slice(0, 12))}</button></span>` +
+    `<span class="rv-meta-item">预演编号 <button type="button" class="rv-copy-chip" data-copy-val="${esc(r.previewId)}" title="点击复制预演编号">${esc(r.previewId.slice(0, 12))}…</button></span>` +
+    (r.replacesPreviewId ? `<span class="rv-meta-item">上一份 ${previewLink(pid, r.replacesPreviewId)}</span>` : "") +
+    (r.supersededBy ? `<span class="rv-meta-item">替代编号 ${previewLink(pid, r.supersededBy)}</span>` : "") +
+    `</div>` +
+    (goal ? `<div class="rv-goal">${ico("board")}<div><b>Agent 提交目标（协作留言板）</b><div>${esc(goal)}</div></div></div>` : "") +
+    `</section>`;
+}
+
+function wireReviewInteractions(container, r) {
+  for (const btn of $$("[data-copy-val]", container)) {
+    btn.onclick = guard(async () => { await navigator.clipboard.writeText(btn.dataset.copyVal); toast("已复制到剪贴板"); });
+  }
+  for (const chip of $$("[data-loc-path]", container)) {
+    chip.onclick = guard(() => openReviewedFile(chip.dataset.locPath, chip.dataset.ref || "", +chip.dataset.locLine || 1));
+  }
+  for (const f of $$("[data-rv-file]", container)) {
+    f.onclick = guard(() => openReviewedFile(f.dataset.rvFile, f.dataset.ref || r.sha));
+  }
+  const syncBtn = $("[data-rv-sync]", container);
+  if (syncBtn) {
+    syncBtn.onclick = guard(async () => {
+      const quote = (value) => "'" + value.replaceAll("'", "''") + "'";
+      const cli = S.cfg.installed ? ".\\hub.cmd" : "python hub.py";
+      const args = ["sync", "id:" + r.project, "-b", syncBtn.dataset.branch, "--remote", syncBtn.dataset.remote, "--from", syncBtn.dataset.target, "--json"];
+      await navigator.clipboard.writeText(`Set-Location -LiteralPath ${quote(S.cfg.cliDirectory)}\n${cli} ${args.map(quote).join(" ")}`);
+      toast("已复制 PowerShell 同步命令");
+    });
+  }
+}
+
+async function loadPushHistory(pid, activeToken = null) {
+  if (!reviewHistoryBox) return;
+  const seq = reviewSequence;
+  try {
+    const data = await api(`projects/${encodeURIComponent(pid)}/push-history?limit=12`);
+    if (seq !== reviewSequence || pid !== S.pid || S.tab !== "push") return;
+    const rows = [];
+    if (data.active && data.active.previewId !== activeToken) {
+      rows.push({...data.active, _isActive: true});
+    }
+    for (const item of data.history || []) rows.push(item);
+    if (!rows.length) { reviewHistoryBox.replaceChildren(); return; }
+    reviewHistoryBox.innerHTML = `<div class="rv-sec-title" style="margin-top:6px">${ico("history", "sm")}<span>最近推送与审核记录</span></div>` +
+      `<div class="rv-hist-list">` + rows.map((it) => {
+        const [stLabel] = reviewStatusMeta[it.status] || [it.status];
+        const cls = it.status === "pushed" ? "pushed" : it.status === "declined" || it.status === "stale" ? "rejected" : it._isActive ? "create" : "skip";
+        const cur = it.previewId === activeToken ? " current" : "";
+        return `<button type="button" class="rv-hist-item${cur}" data-hist-token="${esc(it.previewId)}">` +
+          `<span class="rv-act-badge ${cls}">${esc(it._isActive ? "当前 · " + stLabel : stLabel)}</span>` +
+          `<code>${esc(it.branch)} → ${esc(it.remote)}/${esc(it.target)}</code>` +
+          `<span class="sha">${esc((it.sha || "").slice(0, 8))}</span>` +
+          (it.reviewNote ? `<span class="muted small ellipsis">意见：${esc(it.reviewNote)}</span>` : "") +
+          `<span class="spacer"></span><code class="muted small">${esc(it.previewId.slice(0, 10))}</code></button>`;
+      }).join("") + `</div>`;
+    for (const el of $$("[data-hist-token]", reviewHistoryBox)) {
+      el.onclick = () => loadPushReview(el.dataset.histToken);
+    }
+  } catch {
+    if (seq === reviewSequence && pid === S.pid && S.tab === "push") reviewHistoryBox.textContent = "暂时无法读取审核历史，请刷新重试。";
+  }
+}
+
+function startReviewCountdown() {
+  clearInterval(reviewCountdownTimer);
+  const tick = () => {
+    const el = $("#rv-ttl");
+    if (!el || S.tab !== "push") { clearInterval(reviewCountdownTimer); return; }
+    const rem = Math.max(0, Math.floor(+el.dataset.exp - Date.now() / 1000));
+    const mm = String(Math.floor(rem / 60)).padStart(2, "0");
+    const ss = String(rem % 60).padStart(2, "0");
+    el.textContent = rem > 0 ? `有效剩余 ${mm}:${ss}` : "已到期，刷新后更新状态";
+  };
+  tick();
+  reviewCountdownTimer = setInterval(tick, 1000);
 }
 
 async function loadPushReview(token = null, receipt = null, notice = "") {
   const seq = ++reviewSequence, pid = S.pid;
+  clearInterval(reviewCountdownTimer);
   const current = () => seq === reviewSequence && pid === S.pid && S.tab === "push";
   const endpoint = `projects/${encodeURIComponent(pid)}`;
   reviewToken = token;
+  reviewHistoryBox.replaceChildren();
   $("#review-copy").hidden = true;
-  reviewBody.textContent = "正在读取预演…";
+  reviewBody.innerHTML = `<div class="rv-card muted">正在读取预演状态…</div>`;
   try {
     const r = receipt || await api(endpoint + "/push-review?" + qs({previewId: token}));
     if (!current()) return;
     reviewToken = r.previewId || null;
     history.replaceState(null, "", `#${encodeURIComponent(pid)}:push` + (r.previewId ? ":" + r.previewId : ""));
     $("#review-copy").hidden = !r.previewId;
-    const head = r.sha ? `<h3>${esc(r.branch)} → ${esc(r.remote)}/${esc(r.target)}</h3><p>提交 <code>${esc(r.sha)}</code><br>预演编号 <code>${esc(r.previewId)}</code></p>` +
-      (r.replacesPreviewId ? `<p>上一份预演 ${previewLink(pid, r.replacesPreviewId)}</p>` : "") : "";
+    renderPushBanner();
+    loadPushHistory(pid, r.previewId || null);
+    const head = reviewHeroHtml(pid, r);
     if (reviewStates[r.status]) {
-      const planTitle = r.status === "declined" ? "退回前的预演计划" : r.status === "superseded" ? "被替代前的预演计划" : "";
+      if (r.status === "empty") {
+        const cli = S.cfg.installed ? ".\\hub.cmd" : "python hub.py";
+        reviewBody.innerHTML = `<div class="rv-card rv-empty">${ico("shield")}<b>暂无待审核的推送预演</b>` +
+          `<span class="hint">Agent 执行 <code>${esc(cli)} push id:${esc(pid)} --dry-run</code> 后，预演会自动显示在此处。</span></div>`;
+        setTimeout(pollStatus, 2500);
+        return;
+      }
+      const planTitle = {declined: "退回前的预演计划", superseded: "被替代前的预演计划", stale: "失效前的预演计划",
+        expired: "过期预演的目标地址"}[r.status] || "推送地址执行记录";
       const urls = (r.pushUrls || []).map((url, i) => {
         const row = r.destinations?.[i];
-        const label = planTitle ? reviewActions[row?.action] :
+        const act = planTitle !== "推送地址执行记录" ? row?.action : (row?.status || "pushed");
+        const label = planTitle !== "推送地址执行记录" ? reviewActions[row?.action] :
           row?.verifiedAfterDisconnect || r.recovered ? "已核实远端收到" :
-          row?.status === "at_target" ? "已是目标提交，已跳过" : row?.status === "pushed" ? "本次已推送" : "";
-        return `<li>${esc(url)}${label ? " · " + label : ""}</li>`;
+          row?.status === "at_target" ? "已是目标提交 · 跳过" : row?.status === "pushed" ? "本次已推送" : "已完成推送";
+        return `<li class="rv-dest-row"><code>${esc(url)}</code>${label ? `<span class="rv-act-badge ${esc(act || "pushed")}">${esc(label)}</span>` : ""}</li>`;
       }).join("");
-      reviewBody.innerHTML = head + `<p>${reviewStates[r.status]}</p>` +
-        (r.supersededBy ? `<p>查看替代此编号的预演 ${previewLink(pid, r.supersededBy)}</p>` : "") +
+      const conflict = r.conflict || r.previousConflict;
+      reviewBody.innerHTML = head +
+        `<div class="rv-card"><p style="margin:0">${esc(reviewStates[r.status])}</p>` +
+        (notice ? `<p class="review-notice" style="margin:8px 0 0">${esc(notice)}</p>` : "") +
+        (r.status === "declined" ? `<div class="rv-goal" style="border-color:rgba(248,113,113,.35);background:rgba(248,113,113,.09)">${ico("alert")}<div><b style="color:#fecaca">退回审核意见</b><div class="review-note">${esc(r.reviewNote || "未填写意见")}</div></div></div>` : "") +
+        (r.status === "superseded" && !r.supersededBy ? `<p class="hint" style="margin:8px 0 0">这份历史记录未保存替代编号。查看项目当前预演时，请向 Agent 核对编号。</p>` : "") +
+        `</div>` +
+        conflictCardHtml(conflict, r.branch, r.remote, r.target, r.status === "stale" && r.pushUrls?.length === 1) +
         (r.delivery ? deliveryHtml(r.delivery, r.status === "superseded") :
-          (planTitle && r.destinations ? `<h4>${planTitle}</h4>` : "") + `<ul>${urls}</ul>`) +
-        (notice ? `<p class="review-notice">${esc(notice)}</p>` : "") +
-        (r.status === "declined" ? `<h4>审核意见</h4><p class="review-note">${esc(r.reviewNote || "未填写意见")}</p>` : "");
-      if (r.status === "superseded" && !r.supersededBy) {
-        reviewBody.append("这份历史记录未保存替代编号。查看项目当前预演时，请向 Agent 核对编号。");
-      }
-      if (!r.supersededBy && ["expired", "superseded", "declined"].includes(r.status)) {
-        const latest = h("button", {className: "ghost small", textContent: "查看当前预演"});
+          (urls ? `<section class="rv-card"><div class="rv-sec-title">${ico("upload", "sm")}<span>${esc(planTitle)}</span></div><ul class="rv-dest-list">${urls}</ul></section>` : ""));
+      if (!r.supersededBy && ["expired", "superseded", "declined", "stale"].includes(r.status)) {
+        const latest = h("button", {className: "ghost small", textContent: "查看当前待审预演"});
         latest.onclick = () => loadPushReview();
-        reviewBody.append(latest);
+        reviewBody.firstElementChild?.querySelector(".rv-top")?.append(latest);
       }
+      wireReviewInteractions(reviewBody, r);
+      loadRegistry(false).catch(() => {});
+      if (r.status === "stale") setTimeout(pollStatus, 2500);
       return;
     }
     const retry = r.status === "reconcile";
     const skip = r.destinations.every((d) => d.action === "skip");
     const action = retry ? "核实推送结果并继续" : skip ? "确认远端状态" : "确认并推送";
-    const note = retry ? "推送已开始，无法退回。最终回执待确认。" :
-      `此预演待审核，有效至 ${new Date(r.expiresAt * 1000).toLocaleTimeString()}。正式推送时会再次核对目标。`;
+    const note = retry ? "Hub 会先核实远端是否收到。如果仍未写入且预演条件有效，可能继续执行推送。" :
+      "正式推送前 Hub 会再次逐地址核对本地分支 SHA 与远端引用，防止竞态覆盖。";
     const comparisons = r.comparisons.map((c) => comparisonHtml(r, c)).join("");
     const needsPreview = ["push_partially_applied", "preview_stale"].includes(r.delivery?.code);
-    reviewBody.innerHTML = head + `<p class="muted">${esc(note)}</p>` + deliveryHtml(r.delivery) +
-      (retry ? `<details><summary>查看原预演计划</summary>${comparisons}</details>` : comparisons) +
-      `<button id="review-confirm" class="primary" ${needsPreview ? "disabled" : ""}>${needsPreview ? "需重新预演" : action}</button>` +
-      (retry ? "" : '<details><summary>退回给 Agent</summary><label>审核意见（选填） <textarea id="review-note" rows="2" maxlength="500"></textarea></label> <button id="review-decline">退回此预演</button></details>') +
-      `<p id="review-result" role="status" class="review-notice">${esc(notice)}</p>`;
+    const quickChips = QUICK_DECLINE_NOTES.map((q) => `<button type="button" class="rv-quick-chip" data-qnote="${esc(q)}">${esc(q)}</button>`).join("");
+    reviewBody.innerHTML = head +
+      `<section class="rv-card rv-decision">` +
+      `<div class="rv-decision-row"><button id="review-confirm" class="primary" ${needsPreview ? "disabled" : ""}>${ico("shield")}${needsPreview ? "需重新预演" : action}</button><span class="muted small">${esc(note)}</span></div>` +
+      (retry ? "" : `<details class="rv-decline-box"><summary>退回给 Agent 修改…</summary>` +
+        `<div class="rv-quick-notes">${quickChips}</div>` +
+        `<div class="rv-decline-form"><textarea id="review-note" rows="2" maxlength="500" placeholder="填写退回原因或修改要求（Agent 可通过 hub_push_review 读取或收到 MCP 通知）"></textarea>` +
+        `<button id="review-decline" class="danger">${ico("x", "sm")}退回此预演</button></div></details>`) +
+      `<p id="review-result" role="status" class="review-notice" style="margin:0">${esc(notice)}</p>` +
+      `</section>` +
+      deliveryHtml(r.delivery) +
+      (retry ? `<details class="rv-card"><summary>查看原预演计划</summary><div style="margin-top:10px;display:flex;flex-direction:column;gap:12px">${comparisons}</div></details>` : comparisons);
+    startReviewCountdown();
+    wireReviewInteractions(reviewBody, r);
+    for (const chip of $$("[data-qnote]", reviewBody)) {
+      chip.onclick = () => {
+        const box = $("#review-note");
+        if (!box) return;
+        box.value = box.value.trim() ? `${box.value.trim()}；${chip.dataset.qnote}` : chip.dataset.qnote;
+        box.focus();
+      };
+    }
     for (const detail of $$("details[data-sha]", reviewBody)) {
       detail.ontoggle = async () => {
         if (!detail.open || detail.dataset.loaded) return;
@@ -593,7 +908,7 @@ async function loadPushReview(token = null, receipt = null, notice = "") {
         box.textContent = "正在读取提交差异…";
         try {
           const d = await api(endpoint + "/commit?" + qs({sha: detail.dataset.sha}));
-          box.innerHTML = renderDiff(d.diff) || "此提交没有可显示的文本差异";
+          box.innerHTML = renderDiff(d.diff) || `<div class="note">此提交没有可显示的文本差异</div>`;
           if (d.diff.length >= 400000) box.append("仅显示差异的前 400000 个字符");
         } catch (e) { box.textContent = e.message; delete detail.dataset.loaded; }
       };
@@ -601,8 +916,8 @@ async function loadPushReview(token = null, receipt = null, notice = "") {
     const submit = async (decline) => {
       if (activeReviews.has(r.previewId)) return;
       activeReviews.add(r.previewId);
-      for (const button of $$("button", reviewBody)) button.disabled = true;
-      $("#review-result").textContent = decline ? "正在提交退回请求，等待最终回执…" : "正在核对远端并执行，请稍候…";
+      for (const button of $$("#review-confirm, #review-decline", reviewBody)) button.disabled = true;
+      $("#review-result").textContent = decline ? "正在提交退回请求，等待最终回执…" : "正在核对远端并执行推送，请稍候…";
       const stillViewing = () => S.tab === "push" && S.pid === pid && reviewToken === r.previewId;
       let outcome, message = "";
       try {
@@ -619,6 +934,7 @@ async function loadPushReview(token = null, receipt = null, notice = "") {
       } finally {
         activeReviews.delete(r.previewId);
       }
+      loadRegistry(false).catch(() => {});
       if (stillViewing()) {
         const pinned = outcome?.previewId === r.previewId && outcome.project === pid && reviewStates[outcome.status];
         await loadPushReview(r.previewId, pinned ? outcome : null, message);
@@ -627,11 +943,11 @@ async function loadPushReview(token = null, receipt = null, notice = "") {
     $("#review-confirm").onclick = () => submit(false);
     if (!retry) $("#review-decline").onclick = () => submit(true);
     if (activeReviews.has(r.previewId)) {
-      for (const button of $$("button", reviewBody)) button.disabled = true;
+      for (const button of $$("#review-confirm, #review-decline", reviewBody)) button.disabled = true;
       $("#review-result").textContent = "正在处理此预演，请稍候…";
     }
     // Watch this exact ID. Reading its status never contacts Git or replaces an unchanged review form.
-    const pollStatus = async () => {
+    async function pollStatus() {
       if (!current()) return;
       if (!document.hidden && !activeReviews.has(r.previewId)) {
         try {
@@ -644,19 +960,112 @@ async function loadPushReview(token = null, receipt = null, notice = "") {
         } catch { /* A transient read failure leaves the pinned review in place. */ }
       }
       if (current()) setTimeout(pollStatus, 2500);
-    };
+    }
     setTimeout(pollStatus, 2500);
-  } catch (e) { if (current()) reviewBody.textContent = [notice, e.message].filter(Boolean).join("\n"); }
+  } catch (e) { if (current()) reviewBody.innerHTML = `<div class="rv-card rv-conflict"><pre>${esc([notice, e.message].filter(Boolean).join("\n"))}</pre></div>`; }
 }
 $("#review-refresh").onclick = () => loadPushReview(reviewToken);
 $("#review-copy").onclick = guard(async () => {
   await navigator.clipboard.writeText(location.href);
   toast("已复制此预演的审核链接");
 });
+const jumpToLookupReview = guard(async () => {
+  const raw = ($("#review-lookup")?.value || "").trim();
+  if (!raw) return loadPushReview();
+  const hashIdx = raw.indexOf("#");
+  if (hashIdx >= 0) {
+    const parts = raw.slice(hashIdx + 1).split(":").map(decodeURIComponent);
+    if (parts.length !== 3 || parts[1] !== "push" || !parts[2] || !S.reg.projects.some((p) => p.id === parts[0]))
+      return toast("请粘贴已登记项目的推送审核链接，或单独输入预演编号。", true);
+    $("#review-lookup").value = "";
+    const hash = `#${encodeURIComponent(parts[0])}:push:${encodeURIComponent(parts[2])}`;
+    if (location.hash === hash) await openFromHash();
+    else location.hash = hash;
+    return;
+  }
+  $("#review-lookup").value = "";
+  await loadPushReview(raw);
+});
+if ($("#review-lookup-btn")) $("#review-lookup-btn").onclick = jumpToLookupReview;
+if ($("#review-lookup")) $("#review-lookup").onkeydown = (e) => { if (e.key === "Enter") jumpToLookupReview(); };
+
+/* ------------------------------------------------------------ agent collaboration board */
+
+let boardRequest = 0;
+async function refreshBoardSummary(pid) {
+  const request = ++boardRequest;
+  try {
+    const b = await api(`projects/${encodeURIComponent(pid)}/board`);
+    if (pid !== S.pid || request !== boardRequest) return;
+    S.boardError = "";
+    S.boardPath = b.path;
+    S.boardEntries = b.entries || [];
+    S.boardBySha = new Map(S.boardEntries.map((e) => [e.sha, e]));
+    if ($("#cnt-board")) $("#cnt-board").textContent = S.boardEntries.length || "";
+    if ($("#board-copy-path")) $("#board-copy-path").hidden = !b.path;
+  } catch (error) {
+    if (pid !== S.pid || request !== boardRequest) return;
+    S.boardEntries = []; S.boardBySha = new Map(); S.boardPath = "";
+    S.boardError = error.message;
+    $("#cnt-board").textContent = "";
+    $("#board-copy-path").hidden = true;
+  }
+  if (S.tab === "board") renderBoardView();
+}
+
+function renderBoardView() {
+  const box = $("#board-body");
+  if (!box) return;
+  if (S.boardError) {
+    box.replaceChildren(h("p", {className: "review-notice", textContent: "无法读取本项目留言板：" + S.boardError}));
+    return;
+  }
+  const entries = [...(S.boardEntries || [])].reverse();
+  if (!entries.length) {
+    box.innerHTML = `<div class="rv-card rv-empty" style="max-width:760px;margin:16px auto">${ico("board")}<b>暂无协作留言记录</b>` +
+      `<span class="hint">当 Agent 使用 <code>hub commit --goal "目标说明"</code> 或 MCP <code>hub_commit</code> 提交改动时，<br>会自动在此记录每次提交的目标意图与实际改动文件范围。</span></div>`;
+    return;
+  }
+  box.innerHTML = `<div class="board-list">` + entries.map((e) => {
+    const ts = e.time ? relTime(Date.parse(e.time) / 1000) : "";
+    const files = (e.files || []).slice(0, 24).map((f) =>
+      `<button type="button" class="board-file" data-bfile="${esc(f)}" data-ref="${esc(e.sha)}">${esc(f)}</button>`
+    ).join("");
+    const extraFiles = (e.files || []).length > 24 ? `<span class="muted small">+${e.files.length - 24} 个文件</span>` : "";
+    return `<article class="board-card">` +
+      `<div class="board-card-head">${ico("bot", "sm")}` +
+      (e.branch ? `<span class="ref-chip head">${esc(e.branch)}</span>` : "") +
+      `<button type="button" class="rv-copy-chip" data-bsha="${esc(e.sha)}" title="在历史页查看该提交差异">${esc((e.sha || "").slice(0, 10))}</button>` +
+      `<span class="muted">${esc(ts)}</span>` +
+      `<span class="spacer"></span><span class="muted small">${(e.files || []).length} 个改动文件</span></div>` +
+      `<div class="board-goal">${esc(e.goal || "")}</div>` +
+      (files ? `<div class="board-files">${files}${extraFiles}</div>` : "") +
+      `</article>`;
+  }).join("") + `</div>`;
+  for (const btn of $$("[data-bfile]", box)) {
+    btn.onclick = guard(() => openReviewedFile(btn.dataset.bfile, btn.dataset.ref));
+  }
+  for (const btn of $$("[data-bsha]", box)) {
+    btn.onclick = () => {
+      history.replaceState(null, "", `#${encodeURIComponent(S.pid)}:history`);
+      switchTab("history", btn.dataset.bsha);
+    };
+  }
+}
+
+const loadBoard = guard(async () => {
+  if (!S.pid) return;
+  await refreshBoardSummary(S.pid);
+});
+if ($("#board-refresh")) $("#board-refresh").onclick = loadBoard;
+if ($("#board-copy-path")) $("#board-copy-path").onclick = guard(async () => {
+  if (S.boardPath) { await navigator.clipboard.writeText(S.boardPath); toast("已复制留言板文件路径"); }
+});
 
 /* ------------------------------------------------------------ history */
 
-const loadHistory = guard(async () => {
+const loadHistory = guard(async (focusSha = null) => {
+  if (focusSha) selectRevision($("#hist-ref"), focusSha);
   const pid = S.pid, ref = $("#hist-ref").value;
   $("#hist-detail").replaceChildren();
   if (!S.proj?.gitInfo.git) { $("#hist-list").innerHTML = `<div class="note muted" style="padding:12px">非 git 仓库</div>`; return; }
@@ -666,22 +1075,29 @@ const loadHistory = guard(async () => {
   list.innerHTML = log.length ? "" : `<div class="note muted" style="padding:12px">还没有提交</div>`;
   for (const c of log) {
     const refs = c.refs ? c.refs.split(", ").map((r) => `<span class="ref-chip${r.startsWith("HEAD") ? " head" : ""}">${esc(r.replace("HEAD -> ", "HEAD → "))}</span>`).join("") : "";
+    const note = S.boardBySha?.get(c.sha);
+    const goalChip = note?.goal && note.goal !== c.subject ? `<div class="refs"><span class="hist-goal-chip" title="协作留言目标：${esc(note.goal)}">🤖 ${esc(note.goal)}</span></div>` : "";
     const row = h("div", { className: "row commit-row" },
       `<div>${esc(c.subject)}</div><div class="sub"><span class="sha">${c.short}</span> · ${esc(c.author)} · ${esc(c.when)}</div>` +
-      (refs ? `<div class="refs">${refs}</div>` : ""));
+      (refs ? `<div class="refs">${refs}</div>` : "") + goalChip);
+    row.dataset.sha = c.sha;
     row.onclick = guard(async () => {
       $$("#hist-list .row").forEach((r) => r.classList.remove("sel")); row.classList.add("sel");
       const d = await api(`projects/${pid}/commit?sha=${c.sha}`);
       if (pid !== S.pid || !row.isConnected || !row.classList.contains("sel")) return;
       const adds = d.files.reduce((n, f) => n + (+f.add || 0), 0), dels = d.files.reduce((n, f) => n + (+f.del || 0), 0);
       const who = d.author.replace(/\s*<.*>$/, "");
+      const boardGoal = S.boardBySha?.get(c.sha)?.goal;
       $("#hist-detail").innerHTML = `<div class="commit-meta"><div class="commit-top">${avatar({ id: who, name: who })}<div><h4>${esc(d.message)}</h4>` +
         `<div class="muted">${esc(d.author)} · ${esc(d.date)}</div></div></div>` +
+        (boardGoal ? `<div class="rv-goal" style="margin-top:10px">${ico("board")}<div><b>协作留言目标</b><div>${esc(boardGoal)}</div></div></div>` : "") +
         `<div class="commit-nums"><span class="sha">${d.sha.slice(0, 12)}</span><span>${d.files.length} 个文件</span><span class="plus">+${adds}</span><span class="minus">−${dels}</span></div></div>` + renderDiff(d.diff);
     });
     list.append(row);
   }
-  list.querySelector(".row")?.click();
+  const targetRow = focusSha ? list.querySelector(`.row[data-sha="${CSS.escape(focusSha)}"]`) : list.querySelector(".row");
+  targetRow?.click();
+  if (focusSha) targetRow?.scrollIntoView({ block: "center" });
 });
 
 /* ------------------------------------------------------------ run */
@@ -875,13 +1291,15 @@ function renderProblemList(el, probs, compact) {
 
 /* ------------------------------------------------------------ dialogs */
 
+for (const cancel of $$("[data-dlg-cancel]")) cancel.onclick = () => $("#dlg").close("cancel");
+
 function dialog(title, bodyHtml, okText = "确定", wire) {
   return new Promise((resolve) => {
     const dlg = $("#dlg");
     $("#dlg-title").textContent = title;
     $("#dlg-body").innerHTML = bodyHtml;
     $("#dlg-ok").textContent = okText;
-    $("#dlg-ok").disabled = false;
+    $("#dlg-ok").disabled = !okText;
     $("#dlg-ok").hidden = !okText;
     wire?.($("#dlg-body"));
     dlg.onclose = () => resolve(dlg.returnValue === "ok" ? $("#dlg-body") : null);
@@ -984,43 +1402,52 @@ const settingsDialog = guard(async () => {
 function agentHelp() {
   const pid = S.pid ? "id:" + S.pid : "<项目>";
   const cli = S.cfg.installed ? ".\\hub.cmd" : "python hub.py";
-  const quote = value => esc("'" + value.replaceAll("'", "''") + "'");
-  dialog("给 Agent 的用法", `<p class="hint">Agent 在 PowerShell 里调用（无需本页打开）。&lt;项目&gt; 可以是 id、名称或路径；加 <code>--json</code> 得到机器可读输出。</p><pre>cd -LiteralPath ${quote(S.cfg.cliDirectory)}
+  const snippet = `cd -LiteralPath '${S.cfg.cliDirectory.replaceAll("'", "''")}'
 ${cli} find "关键词" --json
-${cli} tag ${quote(pid)} --add 待发布
-${cli} find --tag 待发布 --json
-${cli} status ${quote(pid)}
+${cli} status '${pid.replaceAll("'", "''")}'
 
-# 提交到指定分支（不切换工作区；分支不存在会从 HEAD 新建）
-${cli} commit ${quote(pid)} -b agent/feature-x -m "feat: 说明" [文件...]
+# 1. 提交到指定分支（不切换当前工作区；自动记录改动目标到项目留言板）
+$commit = ${cli} commit '${pid.replaceAll("'", "''")}' -b agent/feature-x -m "feat: 说明" --goal "本次改动目标" [文件...] --json | ConvertFrom-Json
+if (!$commit.sha) { throw "请先核对提交回执" }
 
-# 核对远端和分支，用户要求推送时带上本次预演返回的编号
-${cli} info ${quote(pid)} --json
-$preview = ${cli} push ${quote(pid)} -b agent/feature-x --remote origin --dry-run --json | ConvertFrom-Json
-if ($preview.previewId) { "${esc(location.origin)}/" + $preview.reviewFragment }
+# 2. 预演推送：一次返回 preflight 变更摘要、未提交提醒、GitHub 鉴权就绪状态与完整审核链接
+$plan = $commit.nextPreviewArguments
+if (!$plan) { throw $commit.nextPreviewHint }
+# 任务指定远端或目标分支时，在 push 命令中加上 --remote 和 --to
+$preview = ${cli} push $plan.project -b $plan.branch --dry-run --expect-sha $plan.expectedSha --json | ConvertFrom-Json
+if (!$preview.previewId) { $preview | ConvertTo-Json -Depth 8; throw "请核对预演回执" }
+if ($preview.reviewUrl) {
+  $preview.reviewUrl
+} elseif ($preview.desktopArguments) {
+  "在 Hub 目录的另一个终端打开审核页：${cli} desktop --open '$($preview.desktopArguments[-1])'"
+}
+$preview.preflight
 
-# 按原编号查看审核意见或推送回执
-${cli} push-review ${quote(pid)} --preview-id $preview.previewId --json
+# 3. 阻塞等待人工在桌面端「确认推送 / 退回意见」（避免轮询空转）
+$review = ${cli} push-review '${pid.replaceAll("'", "''")}' --preview-id $preview.previewId --status-only --wait 60 --json | ConvertFrom-Json
 
-# 需要人工审核时，把上面的链接交给审核人，由对方在本机页面确认。
-# 用户已授权 Agent 直接推送时，单独执行下一行并去掉 #：
-# ${cli} push ${quote(pid)} -b agent/feature-x --remote origin --preview-id $preview.previewId --json
+# 4. 若用户已授权 Agent 直接推送，可凭预演编号正式执行：
+# ${cli} push '${pid.replaceAll("'", "''")}' --preview-id $preview.previewId --json
 
-# 语法/静态检查，有错误时退出码为 1
-${cli} check ${quote(pid)}
+# 5. 遇到 non_fast_forward 时，核对回执中的 recovery.arguments
+# 用其中的 project、branch、remote、fromBranch、expectedSha、expectedDestination 同步
+# 同步成功后用返回的 nextPreviewArguments 重新预演
 
-# 运行项目 N 秒，捕获报错（Traceback / 文件:行），有错误退出码为 1
-${cli} run ${quote(pid)} --timeout 20
-${cli} run ${quote(pid)} --cmd "python -m pytest -x -q"
-
-# 分组 & 登记
-${cli} add D:\\path\\to\\proj --group "Forge 全家桶"
-${cli} group "Forge 全家桶" forge forge-gui</pre><p class="hint">详细说明见仓库里的 AGENTS.md。</p>`, "");
+# 6. 语法/静态检查与限时运行诊断
+${cli} check '${pid.replaceAll("'", "''")}'
+${cli} run '${pid.replaceAll("'", "''")}' --timeout 20`;
+  dialog("给 Agent 的用法（PowerShell / MCP）",
+    `<p class="hint">Agent 可在终端调用以下命令，也可在「GitHub」设置中一键复制 MCP 配置（含 <code>hub_commit</code> / <code>hub_push</code> / <code>hub_push_review</code> / <code>hub_sync</code>）。</p>` +
+    `<pre id="agent-help-pre">${esc(snippet)}</pre>` +
+    `<div style="display:flex;align-items:center;justify-content:space-between;margin-top:8px"><span class="hint">详细协议与错误恢复约定见仓库内的 AGENTS.md。</span><button type="button" class="ghost small" data-copy-agent>${ico("copy", "sm")}复制命令模板</button></div>`,
+    "", (el) => {
+      el.querySelector("[data-copy-agent]").onclick = guard(async () => { await navigator.clipboard.writeText(snippet); toast("已复制 Agent 命令模板"); });
+    });
 }
 
 /* ------------------------------------------------------------ wiring */
 
-$("#search").oninput = renderSidebar;
+$("#search").oninput = () => filterSidebar();
 $("#btn-add").onclick = $("#btn-add2").onclick = addDialog;
 $("#btn-scan").onclick = $("#btn-scan2").onclick = scanDialog;
 $("#btn-group").onclick = groupDialog;
@@ -1082,19 +1509,27 @@ $("#commit-form").onsubmit = guard(async (e) => {
   if (submit.disabled) return;
   submit.disabled = true;
   let r;
-  try { r = await api(`projects/${pid}/commit`, { branch: $("#cm-branch").value.trim(), message: $("#cm-msg").value, files }); }
+  const goal = $("#cm-goal")?.value.trim() || undefined;
+  try { r = await api(`projects/${pid}/commit`, { branch: $("#cm-branch").value.trim(), message: $("#cm-msg").value, files, goal }); }
   finally { submit.disabled = false; }
   if (pid !== S.pid) return;
   toast(`已提交到 ${r.branch}${r.created ? "（新分支）" : ""} · ${r.sha.slice(0, 8)}`);
-  $("#cm-msg").value = ""; S.unchecked.clear();
+  if (r.board?.recorded === false) toast(r.board.message, true);
+  refreshBoardSummary(pid);
+  $("#cm-msg").value = ""; if ($("#cm-goal")) $("#cm-goal").value = ""; S.unchecked.clear();
   await refreshProject(); $("#chg-diff").innerHTML = "";
 });
 $("#btn-git-init").onclick = guard(async () => { await api(`projects/${S.pid}/git-init`, {}); await refreshProject(); toast("已初始化 git 仓库"); });
-$("#hist-ref").onchange = loadHistory;
+$("#hist-ref").onchange = () => loadHistory();
 $("#run-cmd").oninput = (e) => (e.target.dataset.touched = "1");
 $("#run-cmd").onkeydown = (e) => { if (e.key === "Enter") changeRun("run"); };
 $("#btn-run").onclick = () => changeRun("run");
 $("#btn-stop").onclick = () => changeRun("stop");
+if ($("#btn-copy-log")) $("#btn-copy-log").onclick = guard(async () => {
+  await navigator.clipboard.writeText($("#console").innerText || "");
+  toast("已复制终端输出");
+});
+if ($("#btn-clear-log")) $("#btn-clear-log").onclick = () => { $("#console").replaceChildren(); };
 $("#watch-toggle").onchange = guard(async (e) => {
   const view = S.activity, project = S.proj, on = e.target.checked;
   if (!project || pendingWatch.has(project.id)) return;
@@ -1124,11 +1559,23 @@ $("#btn-check").onclick = guard(async () => {
   }
 });
 
-// Only the visible project consumes log and diagnostic snapshots.
-setInterval(() => { if (S.proj && (S.tab === "run" || !$("#btn-stop").disabled)) pollRun(); }, 800);
-setInterval(() => { if (S.proj && (S.tab === "problems" || $("#watch-toggle").checked || S.activity.watchError)) pollProblems(); }, 1200);
-setInterval(() => loadRegistry().catch(() => {}), 5000);
-setInterval(() => { if (S.pid && S.tab === "changes" && document.hasFocus()) refreshProject().catch(() => {}); }, 4000);
+// Keep at most one periodic request of each kind outstanding. Resume on return to the window.
+function pollVisible(interval, read) {
+  let busy = false;
+  async function tick() {
+    if (document.hidden || busy) return;
+    busy = true;
+    try { await read(); }
+    catch { /* Retry on the next tick. */ }
+    finally { busy = false; }
+  }
+  setInterval(tick, interval);
+  document.addEventListener("visibilitychange", tick);
+}
+pollVisible(800, () => S.proj && (S.tab === "run" || !$("#btn-stop").disabled) && pollRun());
+pollVisible(1200, () => S.proj && (S.tab === "problems" || $("#watch-toggle").checked || S.activity.watchError) && pollProblems());
+pollVisible(5000, () => loadRegistry());
+pollVisible(4000, () => S.pid && S.tab === "changes" && document.hasFocus() && refreshProject());
 
 // deep links: #<project>[:<tab>[:<file>]]   e.g. #py-tool:source:main.py
 async function openFromHash() {
@@ -1151,18 +1598,48 @@ window.addEventListener("beforeunload", (ev) => {
 
 guard(async () => {
   S.cfg = await api("config");
-  await loadRegistry();
-  if (!(await openFromHash())) showLanding(true);
+  await loadRegistry(false);
+  if (!(await openFromHash())) showLanding();
 })();
 
 document.addEventListener("click", (ev) => {
   const tag = ev.target.closest?.(".tag[data-tag]");
   if (!tag) return;
   ev.stopPropagation(); ev.preventDefault();
-  $("#search").value = tag.dataset.tag; renderSidebar(); $("#search").focus();
+  $("#search").value = tag.dataset.tag;
+  filterSidebar(tag.dataset.tag);
+  if (!$("#palette").hidden) closePalette();
+  $("#search").focus();
 }, true);
 
-/* ------------------------------------------------------------ starry sky */
+/* ------------------------------------------------------------ sidebar resize & starry sky */
+
+(function initSidebarResize() {
+  const resizer = $("#sidebar-resizer");
+  const saved = +localStorage.hubSideWidth;
+  if (saved >= 224 && saved <= 420) document.documentElement.style.setProperty("--side-w", saved + "px");
+  if (!resizer) return;
+  resizer.ondblclick = () => {
+    delete localStorage.hubSideWidth;
+    document.documentElement.style.removeProperty("--side-w");
+  };
+  resizer.onmousedown = (ev) => {
+    ev.preventDefault();
+    resizer.classList.add("dragging");
+    const onMove = (e) => {
+      const w = Math.max(224, Math.min(420, e.clientX));
+      document.documentElement.style.setProperty("--side-w", w + "px");
+      localStorage.hubSideWidth = String(w);
+    };
+    const onUp = () => {
+      resizer.classList.remove("dragging");
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+})();
 
 (function initStarfield() {
   const canvas = $("#starfield");
@@ -1171,47 +1648,66 @@ document.addEventListener("click", (ev) => {
   if (!ctx) return;
 
   const COLORS = [
-    [244, 248, 255], // pure starlight
-    [194, 220, 255], // blue-white giant
-    [224, 210, 255], // cosmic lavender
-    [255, 236, 198], // warm starlight
-    [172, 236, 255], // cyan tint
+    [244, 248, 255],
+    [194, 220, 255],
+    [224, 210, 255],
+    [255, 236, 198],
+    [172, 236, 255],
   ];
+  // Pre-rendered offscreen glow sprites eliminate per-frame createRadialGradient overhead.
+  const SPRITES = COLORS.map(([cr, cg, cb]) => {
+    const sc = document.createElement("canvas");
+    sc.width = sc.height = 32;
+    const sctx = sc.getContext("2d");
+    const g = sctx.createRadialGradient(16, 16, 0, 16, 16, 16);
+    g.addColorStop(0, `rgba(${cr},${cg},${cb},1)`);
+    g.addColorStop(0.26, `rgba(${cr},${cg},${cb},0.48)`);
+    g.addColorStop(1, `rgba(${cr},${cg},${cb},0)`);
+    sctx.fillStyle = g;
+    sctx.fillRect(0, 0, 32, 32);
+    return sc;
+  });
   const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+  let fxOff = localStorage.hubAmbientFx === "0";
+  const fxBtn = $("#btn-fx");
+  const syncFxUi = () => {
+    document.body.classList.toggle("fx-off", fxOff);
+    if (fxBtn) fxBtn.classList.toggle("off", fxOff);
+  };
+  syncFxUi();
 
   let w = 0, h = 0, dpr = 1;
   let stars = [];
   let meteors = [];
   let rafId = 0;
   let lastTs = 0;
-  let nextMeteorAt = 2400;
+  let nextMeteorAt = 3200;
 
   function makeStars() {
     const area = w * h;
-    const count = Math.max(120, Math.min(320, Math.round(area / 6200)));
+    const count = Math.max(100, Math.min(260, Math.round(area / 7200)));
     stars = [];
     for (let i = 0; i < count; i++) {
       const roll = Math.random();
-      const tier = roll < 0.66 ? 0 : roll < 0.93 ? 1 : 2;
-      const r = tier === 0 ? 0.45 + Math.random() * 0.55
-        : tier === 1 ? 1.0 + Math.random() * 0.6
-        : 1.65 + Math.random() * 0.75;
-      const color = COLORS[Math.floor(Math.random() * COLORS.length)];
+      const tier = roll < 0.68 ? 0 : roll < 0.94 ? 1 : 2;
+      const r = tier === 0 ? 0.5 + Math.random() * 0.5
+        : tier === 1 ? 1.0 + Math.random() * 0.55
+        : 1.6 + Math.random() * 0.7;
+      const ci = Math.floor(Math.random() * COLORS.length);
       stars.push({
         x: Math.random() * w,
         y: Math.random() * h,
         r,
         tier,
-        color,
-        base: tier === 0 ? 0.22 + Math.random() * 0.36
-          : tier === 1 ? 0.48 + Math.random() * 0.38
-          : 0.72 + Math.random() * 0.28,
-        amp: tier === 0 ? 0.14 + Math.random() * 0.18 : 0.2 + Math.random() * 0.24,
-        speed: 0.0005 + Math.random() * 0.0014,
+        ci,
+        color: COLORS[ci],
+        base: tier === 0 ? 0.22 + Math.random() * 0.34 : tier === 1 ? 0.46 + Math.random() * 0.36 : 0.72 + Math.random() * 0.26,
+        amp: tier === 0 ? 0.12 + Math.random() * 0.16 : 0.18 + Math.random() * 0.22,
+        speed: 0.00045 + Math.random() * 0.0012,
         phase: Math.random() * Math.PI * 2,
-        driftX: (tier === 0 ? 0.0025 : tier === 1 ? 0.005 : 0.008) * (Math.random() < 0.5 ? 1 : 0.6),
-        driftY: -0.0015 - tier * 0.0015,
-        sparkle: tier === 2 && Math.random() < 0.65,
+        driftX: (tier === 0 ? 0.002 : tier === 1 ? 0.004 : 0.007) * (Math.random() < 0.5 ? 1 : 0.6),
+        driftY: -0.0012 - tier * 0.0012,
+        sparkle: tier === 2 && Math.random() < 0.6,
       });
     }
   }
@@ -1226,35 +1722,29 @@ document.addEventListener("click", (ev) => {
     canvas.style.height = h + "px";
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     makeStars();
-    draw(performance.now(), 0);
+    if (!fxOff) draw(performance.now(), 0);
   }
 
   function spawnMeteor(now) {
     const startX = w * (0.2 + Math.random() * 0.78);
     const startY = h * (0.04 + Math.random() * 0.36);
     const angle = Math.PI * (0.68 + Math.random() * 0.14);
-    const speed = 0.52 + Math.random() * 0.32;
+    const speed = 0.5 + Math.random() * 0.3;
     meteors.push({
-      x: startX,
-      y: startY,
-      vx: Math.cos(angle) * speed,
-      vy: Math.sin(angle) * speed,
-      len: 75 + Math.random() * 85,
-      life: 0,
-      maxLife: 620 + Math.random() * 380,
+      x: startX, y: startY,
+      vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed,
+      len: 75 + Math.random() * 85, life: 0, maxLife: 620 + Math.random() * 380,
     });
-    nextMeteorAt = now + 4500 + Math.random() * 6500;
+    nextMeteorAt = now + 5500 + Math.random() * 7500;
   }
 
   function draw(now, dt) {
     ctx.clearRect(0, 0, w, h);
-
-    // Subtle galactic band glow across the diagonal
     const band = ctx.createLinearGradient(0, h * 0.12, w, h * 0.88);
     band.addColorStop(0, "rgba(96, 130, 255, 0)");
-    band.addColorStop(0.35, "rgba(104, 138, 255, 0.032)");
-    band.addColorStop(0.55, "rgba(168, 120, 255, 0.042)");
-    band.addColorStop(0.78, "rgba(56, 189, 248, 0.024)");
+    band.addColorStop(0.35, "rgba(104, 138, 255, 0.028)");
+    band.addColorStop(0.55, "rgba(168, 120, 255, 0.038)");
+    band.addColorStop(0.78, "rgba(56, 189, 248, 0.022)");
     band.addColorStop(1, "rgba(56, 189, 248, 0)");
     ctx.fillStyle = band;
     ctx.fillRect(0, 0, w, h);
@@ -1268,45 +1758,36 @@ document.addEventListener("click", (ev) => {
       }
       const tw = Math.sin(now * s.speed + s.phase);
       const alpha = Math.max(0.08, Math.min(1, s.base + tw * s.amp));
-      const [cr, cg, cb] = s.color;
-
       if (s.tier >= 1) {
-        const haloR = s.r * (s.tier === 2 ? 4.6 : 2.8);
-        const g = ctx.createRadialGradient(s.x, s.y, 0, s.x, s.y, haloR);
-        g.addColorStop(0, `rgba(${cr},${cg},${cb},${(alpha * 0.55).toFixed(3)})`);
-        g.addColorStop(1, `rgba(${cr},${cg},${cb},0)`);
-        ctx.fillStyle = g;
-        ctx.beginPath();
-        ctx.arc(s.x, s.y, haloR, 0, Math.PI * 2);
-        ctx.fill();
+        const haloR = s.r * (s.tier === 2 ? 4.4 : 2.7);
+        ctx.globalAlpha = alpha * 0.82;
+        ctx.drawImage(SPRITES[s.ci], s.x - haloR, s.y - haloR, haloR * 2, haloR * 2);
       }
-
-      ctx.fillStyle = `rgba(${cr},${cg},${cb},${alpha.toFixed(3)})`;
+      const [cr, cg, cb] = s.color;
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = `rgb(${cr},${cg},${cb})`;
       ctx.beginPath();
       ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
       ctx.fill();
 
-      if (s.sparkle && alpha > 0.62) {
-        const arm = s.r * (2.6 + tw * 0.7);
-        ctx.strokeStyle = `rgba(${cr},${cg},${cb},${(alpha * 0.42).toFixed(3)})`;
+      if (s.sparkle && alpha > 0.65) {
+        const arm = s.r * (2.5 + tw * 0.6);
+        ctx.globalAlpha = alpha * 0.4;
+        ctx.strokeStyle = `rgb(${cr},${cg},${cb})`;
         ctx.lineWidth = 0.75;
         ctx.beginPath();
-        ctx.moveTo(s.x - arm, s.y);
-        ctx.lineTo(s.x + arm, s.y);
-        ctx.moveTo(s.x, s.y - arm);
-        ctx.lineTo(s.x, s.y + arm);
+        ctx.moveTo(s.x - arm, s.y); ctx.lineTo(s.x + arm, s.y);
+        ctx.moveTo(s.x, s.y - arm); ctx.lineTo(s.x, s.y + arm);
         ctx.stroke();
       }
     }
+    ctx.globalAlpha = 1;
 
-    // Shooting stars
     if (dt > 0) {
       if (now >= nextMeteorAt && meteors.length < 2) spawnMeteor(now);
       for (let i = meteors.length - 1; i >= 0; i--) {
         const m = meteors[i];
-        m.life += dt;
-        m.x += m.vx * dt;
-        m.y += m.vy * dt;
+        m.life += dt; m.x += m.vx * dt; m.y += m.vy * dt;
         const t = m.life / m.maxLife;
         if (t >= 1) { meteors.splice(i, 1); continue; }
         const fade = t < 0.2 ? t / 0.2 : 1 - (t - 0.2) / 0.8;
@@ -1314,38 +1795,38 @@ document.addEventListener("click", (ev) => {
         const tx = m.x - (m.vx / spd) * m.len;
         const ty = m.y - (m.vy / spd) * m.len;
         const grad = ctx.createLinearGradient(m.x, m.y, tx, ty);
-        grad.addColorStop(0, `rgba(255, 255, 255, ${(0.92 * fade).toFixed(3)})`);
-        grad.addColorStop(0.28, `rgba(173, 210, 255, ${(0.48 * fade).toFixed(3)})`);
+        grad.addColorStop(0, `rgba(255, 255, 255, ${(0.9 * fade).toFixed(3)})`);
+        grad.addColorStop(0.3, `rgba(173, 210, 255, ${(0.45 * fade).toFixed(3)})`);
         grad.addColorStop(1, "rgba(139, 92, 246, 0)");
-        ctx.strokeStyle = grad;
-        ctx.lineWidth = 1.6;
-        ctx.lineCap = "round";
-        ctx.beginPath();
-        ctx.moveTo(m.x, m.y);
-        ctx.lineTo(tx, ty);
-        ctx.stroke();
-
-        ctx.fillStyle = `rgba(255, 255, 255, ${(0.95 * fade).toFixed(3)})`;
-        ctx.beginPath();
-        ctx.arc(m.x, m.y, 1.4, 0, Math.PI * 2);
-        ctx.fill();
+        ctx.strokeStyle = grad; ctx.lineWidth = 1.5; ctx.lineCap = "round";
+        ctx.beginPath(); ctx.moveTo(m.x, m.y); ctx.lineTo(tx, ty); ctx.stroke();
       }
     }
   }
 
   function tick(now) {
-    if (document.hidden || reduceMotion?.matches) { rafId = 0; return; }
-    const dt = lastTs ? Math.min(48, now - lastTs) : 16;
+    if (fxOff || document.hidden || reduceMotion?.matches) { rafId = 0; return; }
+    if (lastTs && now - lastTs < 30) { rafId = requestAnimationFrame(tick); return; } // cap ~33fps for ultra-low idle GPU
+    const dt = lastTs ? Math.min(50, now - lastTs) : 16;
     lastTs = now;
     draw(now, dt);
     rafId = requestAnimationFrame(tick);
   }
 
   function start() {
+    if (fxOff) { if (rafId) { cancelAnimationFrame(rafId); rafId = 0; } ctx.clearRect(0, 0, w, h); return; }
     if (reduceMotion?.matches) { draw(performance.now(), 0); return; }
     if (!rafId && !document.hidden) { lastTs = 0; rafId = requestAnimationFrame(tick); }
   }
 
+  if (fxBtn) {
+    fxBtn.onclick = () => {
+      fxOff = !fxOff;
+      localStorage.hubAmbientFx = fxOff ? "0" : "1";
+      syncFxUi();
+      start();
+    };
+  }
   window.addEventListener("resize", resize);
   document.addEventListener("visibilitychange", () => {
     if (document.hidden && rafId) { cancelAnimationFrame(rafId); rafId = 0; }
@@ -1370,7 +1851,7 @@ const relTime = (ts) => {
 };
 
 /* ---------------- landing: overview dashboard (or welcome hero when nothing is registered) */
-let homeLoadedAt = 0;
+let homeLoadedAt = 0, homePending = false;
 function showLanding(force = false) {
   const landing = !S.pid;
   const hasProjects = S.reg.projects.length > 0;
@@ -1380,12 +1861,21 @@ function showLanding(force = false) {
 }
 
 const loadHome = guard(async () => {
+  if (homePending || S.pid) return;
+  homePending = true;
   homeLoadedAt = Date.now();
   $("#home-sub").textContent = "正在读取各项目状态…";
-  const r = await api("overview");
+  let r;
+  try { r = await api("overview"); }
+  catch (error) {
+    if (!S.pid) $("#home-sub").textContent = "读取总览失败：" + error.message;
+    return;
+  } finally { homePending = false; }
   if (S.pid) return;
   const sm = r.summary;
-  $("#home-sub").textContent = `${sm.projects} 个项目 · 读取用时 ${r.seconds}s`;
+  $("#home-sub").textContent = `${sm.projects} 个项目 · 读取用时 ${r.seconds}s` +
+    (sm.pendingReviews ? ` · ${sm.pendingReviews} 个待审核 Agent 推送` : "") +
+    (sm.unavailable ? ` · ${sm.unavailable} 个项目状态读取不完整` : "");
   const card = (c, icon, n, label, filter) =>
     `<button class="home-card${n ? "" : " zero"}" style="--c:${c}" data-filter="${filter}">${ico(icon)}<b>${n}</b><span>${label}</span></button>`;
   $("#home-cards").innerHTML =
@@ -1393,10 +1883,11 @@ const loadHome = guard(async () => {
     card("#fbbf24", "diff", sm.dirty, "有未提交改动", "dirty") +
     card("#34d399", "upload", sm.ahead, "待推送", "ahead") +
     card("#22d3ee", "history", sm.behind, "落后上游", "behind") +
-    card("#c084fc", "github", sm.noRemote, "未配置远端", "noremote") +
+    (sm.pendingReviews ? card("#a855f7", "shield", sm.pendingReviews, "待审核推送", "review")
+                       : card("#c084fc", "github", sm.noRemote, "未配置远端", "noremote")) +
     card("#f87171", "alert", sm.missing, "目录失效", "missing");
   S.homeRows = r.projects;
-  renderHomeTable(S.homeFilter || "all");
+  renderHomeTable(S.homeFilter === "review" && !sm.pendingReviews ? "all" : (S.homeFilter || "all"));
   $$("#home-cards .home-card").forEach((b) => (b.onclick = () => renderHomeTable(b.dataset.filter)));
 });
 
@@ -1405,15 +1896,19 @@ function renderHomeTable(filter) {
   $$("#home-cards .home-card").forEach((b) => b.classList.toggle("on", b.dataset.filter === filter));
   const test = {
     all: () => true, dirty: (p) => p.changes, ahead: (p) => p.ahead, behind: (p) => p.behind,
-    noremote: (p) => p.git && !p.remote, missing: (p) => !p.exists,
-  }[filter];
+    review: (p) => !!p.pendingPush,
+    noremote: (p) => p.git && !p.statusError && !p.remote, missing: (p) => !p.exists,
+  }[filter] || (() => true);
   const rows = (S.homeRows || []).filter(test);
   const g = (id) => groupOf(id);
   $("#home-table").innerHTML = `<thead><tr><th>项目</th><th>分组</th><th>分支</th><th>状态</th><th>最近提交</th><th>远端</th></tr></thead><tbody>` +
     (rows.length ? rows.map((p) => {
-      const state = !p.exists ? `<span class="st-chip bad">目录失效</span>` : !p.git ? `<span class="st-chip">非 git</span>` :
+      const reviewChip = p.pendingPush ? `<span class="st-chip push" data-jump-review="${esc(p.id)}:${esc(p.pendingPush.previewId)}" title="点击打开推送审核">🤖 待审</span>` : "";
+      const state = (!p.exists ? `<span class="st-chip bad">目录失效</span>` :
+        p.statusError ? `<span class="st-chip warn" title="${esc(p.statusError)}">状态读取不完整</span>` :
+        !p.git ? `<span class="st-chip">非 git</span>` :
         (p.changes ? `<span class="st-chip warn">✎ ${p.changes}</span>` : `<span class="st-chip ok">干净</span>`) +
-        (p.ahead ? `<span class="st-chip ok">↑${p.ahead}</span>` : "") + (p.behind ? `<span class="st-chip info">↓${p.behind}</span>` : "");
+        (p.ahead ? `<span class="st-chip ok">↑${p.ahead}</span>` : "") + (p.behind ? `<span class="st-chip info">↓${p.behind}</span>` : "")) + reviewChip;
       const remote = p.remote ? (p.remote.includes("github.com") ? `${ico("github", "sm")} ${esc(p.remote.replace(/^https:\/\/github.com\//, "").replace(/\.git$/, ""))}` : esc(p.remote))
         : p.git ? `<span class="muted">—</span>` : "";
       return `<tr data-id="${esc(p.id)}"><td><div class="cell-name">${avatar(p)}<div><b>${p.pinned ? ico("star", "pin-mark") : ""}${esc(p.name)}</b>` +
@@ -1423,6 +1918,14 @@ function renderHomeTable(filter) {
         `<td><div class="ellipsis">${esc(p.lastCommit?.subject || "—")}</div><div class="muted small">${relTime(p.lastCommit?.time)}</div></td>` +
         `<td class="remote-cell">${remote}</td></tr>`;
     }).join("") : `<tr><td colspan="6" class="muted empty-row">没有符合条件的项目</td></tr>`) + "</tbody>";
+  $$("#home-table [data-jump-review]").forEach((chip) => {
+    chip.onclick = guard(async (ev) => {
+      ev.stopPropagation();
+      const [pid, token] = chip.dataset.jumpReview.split(":");
+      location.hash = `${encodeURIComponent(pid)}:push:${token}`;
+      await openFromHash();
+    });
+  });
   $$("#home-table tbody tr[data-id]").forEach((tr) => (tr.onclick = guard(() => selectProject(tr.dataset.id))));
 }
 $("#btn-home").onclick = guard(async () => {
@@ -1445,8 +1948,28 @@ refreshProject = async function () {
   const onGitHub = gi.git && /github\.com/.test(gi.remote || "");
   $("#btn-publish").hidden = !gi.git || onGitHub;
   $("#btn-publish span").textContent = gi.remote ? "另建 GitHub 仓库" : "发布到 GitHub";
+  if ($("#btn-sync")) $("#btn-sync").hidden = !(gi.git && gi.upstreamRemote && gi.upstreamRemote !== "." && gi.upstreamBranch && gi.behind > 0);
   $("#p-missing").hidden = reg.exists !== false;
+  updateProjectPushBadge();
 };
+$("#p-path").onclick = guard(async () => {
+  if (S.proj?.path) { await navigator.clipboard.writeText(S.proj.path); toast("已复制项目目录路径"); }
+});
+if ($("#btn-sync")) $("#btn-sync").onclick = guard(async () => {
+  const btn = $("#btn-sync");
+  const {id, gitInfo: gi} = S.proj;
+  if (!confirm(`从 ${gi.upstreamRemote}/${gi.upstreamBranch} 同步本地分支 ${gi.branch}？本地未推送的提交可能会被变基。`)) return;
+  btn.disabled = true;
+  try {
+    const res = await api(`projects/${encodeURIComponent(id)}/sync`, {source: "upstream", strategy: "rebase",
+      branch: gi.branch, remote: gi.upstreamRemote, fromBranch: gi.upstreamBranch});
+    toast(res.message || "已同步远端分支");
+    if (S.pid !== id) return;
+    await refreshProject();
+    if (S.tab === "history") loadHistory();
+    if (S.tab === "source") loadFiles();
+  } finally { btn.disabled = false; }
+});
 $("#btn-pin").onclick = guard(async () => {
   const reg = S.reg.projects.find((x) => x.id === S.pid);
   await api(`projects/${S.pid}/pin`, { pinned: !reg?.pinned });
@@ -1585,14 +2108,20 @@ $("#batch-pin").onclick = guard(async () => {
 });
 
 /* ---------------- command palette: projects + code search across projects */
-const PAL = { mode: "projects", items: [], index: 0, seq: 0 };
+const PAL = { mode: "projects", items: [], index: 0, seq: 0, searching: false };
 function openPalette(mode = "projects") {
   $("#palette").hidden = false;
   setPalMode(mode);
   $("#pal-q").focus(); $("#pal-q").select();
   runPalette();
 }
-function closePalette() { $("#palette").hidden = true; }
+function closePalette() {
+  $("#palette").hidden = true;
+  clearTimeout(palTimer);
+  ++PAL.seq;
+  PAL.items = [];
+  PAL.searching = false;
+}
 function setPalMode(mode) {
   PAL.mode = mode;
   $("#pal-mode").textContent = mode === "code" ? "代码" : "项目";
@@ -1601,28 +2130,43 @@ function setPalMode(mode) {
   $("#pal-q").placeholder = mode === "code" ? "在所有项目中搜索代码…  回车搜索" : "项目名、标签、备注…  Tab 切换到代码搜索";
 }
 let palTimer = 0;
-function runPalette(now = false) {
+function runPalette(now = false, more = false) {
   clearTimeout(palTimer);
-  if (PAL.mode === "code" && !now) return;  // code search runs on Enter
-  palTimer = setTimeout(guard(async () => {
-    const q = $("#pal-q").value.trim();
-    const seq = ++PAL.seq;
+  const seq = ++PAL.seq;
+  const q = PAL.mode === "code" ? $("#pal-q").value : $("#pal-q").value.trim();
+  const previousCount = more ? PAL.items.length - 1 : 0;
+  PAL.items = [];
+  PAL.index = 0;
+  PAL.searching = false;
+  $("#pal-stat").textContent = "";
+  const results = $("#pal-results");
+  if (PAL.mode === "code" && (!q || !now)) {
+    results.replaceChildren(h("div", {className: "pal-empty", textContent: "输入要找的文字，按回车搜索工作区"}));
+    return;
+  }
+  results.replaceChildren(h("div", {className: "pal-empty", textContent: "搜索中…"}));
+  PAL.searching = true;
+  async function search() {
     if (PAL.mode === "projects") {
-      const res = await api("search?" + qs({ q }));
+      const result = await api("search?" + qs({q, view: "page", limit: previousCount + 50}));
       if (seq !== PAL.seq) return;
-      PAL.items = res.map((p) => ({ kind: "project", p }));
+      const res = result.projects;
+      PAL.items = res.map((p) => ({kind: "project", p}));
       $("#pal-results").innerHTML = res.length ? res.map((p, i) =>
         `<div class="pal-item" data-i="${i}">${avatar(p)}<div class="pal-main"><b>${esc(p.name)}</b>` +
         `<span class="muted small">${esc(p.groupName)} · ${esc(p.path)}</span></div>` +
         `<div class="pal-tags">${(p.tags || []).slice(0, 3).map((t) => tagChip(t, true)).join("")}${p.fuzzy ? '<span class="st-chip">模糊</span>' : ""}</div></div>`).join("")
         : `<div class="pal-empty">${q ? `没有匹配「${esc(q)}」的项目。按 Tab 改为在代码中搜索。` : "还没有登记项目"}</div>`;
+      if (res.length < result.total) {
+        results.insertAdjacentHTML("beforeend", `<button class="pal-item" data-i="${res.length}">显示更多项目（${res.length}/${result.total}）</button>`);
+        PAL.items.push({kind: "more"});
+      }
     } else {
-      if (!q) { $("#pal-results").innerHTML = `<div class="pal-empty">输入要找的文字，回车搜索所有项目的文件内容</div>`; PAL.items = []; return; }
-      $("#pal-stat").textContent = "搜索中…";
       const r = await api("grep?" + qs({ pattern: q, regex: $("#pal-regex").checked ? 1 : "", case: $("#pal-case").checked ? 1 : "",
-        glob: $("#pal-glob").value.trim(), max: 20 }));
+        word: $("#pal-word").checked ? 1 : "", glob: $("#pal-glob").value.trim(), max: 20 }));
       if (seq !== PAL.seq) return;
-      $("#pal-stat").textContent = `${r.total} 处 · ${r.matched}/${r.projects} 个项目 · ${r.seconds}s`;
+      const limited = r.results.some((res) => res.truncated);
+      $("#pal-stat").textContent = `${limited ? "至少 " : ""}${r.total} 行 · ${r.matched}/${r.projects} 个项目 · ${r.seconds}s`;
       PAL.items = [];
       let html = "";
       for (const res of r.results) {
@@ -1635,33 +2179,54 @@ function runPalette(now = false) {
       }
       $("#pal-results").innerHTML = html || `<div class="pal-empty">没有找到「${esc(q)}」</div>`;
     }
-    PAL.index = 0; markPal();
+    PAL.index = Math.min(previousCount, Math.max(0, PAL.items.length - 1)); markPal();
     $$("#pal-results .pal-item").forEach((el) => {
       el.onmouseenter = () => { PAL.index = +el.dataset.i; markPal(false); };
       el.onclick = () => choosePal(+el.dataset.i);
     });
-  }), now ? 0 : 120);
+  }
+  palTimer = setTimeout(async () => {
+    try { await search(); }
+    catch (error) {
+      if (seq === PAL.seq) results.replaceChildren(h("div", {className: "pal-empty", textContent: error.message}));
+    } finally {
+      if (seq === PAL.seq) PAL.searching = false;
+    }
+  }, now ? 0 : 120);
 }
 function markPal(scroll = true) {
-  $$("#pal-results .pal-item").forEach((el) => el.classList.toggle("on", +el.dataset.i === PAL.index));
-  if (scroll) $(`#pal-results .pal-item[data-i="${PAL.index}"]`)?.scrollIntoView({ block: "nearest" });
+  $("#pal-results .pal-item.on")?.classList.remove("on");
+  const selected = $(`#pal-results .pal-item[data-i="${PAL.index}"]`);
+  selected?.classList.add("on");
+  if (scroll) selected?.scrollIntoView({ block: "nearest" });
 }
 const choosePal = guard(async (i) => {
   const it = PAL.items[i];
   if (!it) return;
+  if (it.kind === "more") { runPalette(true, true); return; }
   closePalette();
   if (it.kind === "project") return selectProject(it.p.id);
   if (S.pid !== it.id) await selectProject(it.id);
   if (S.pid !== it.id) return;
+  if (S.fileRef) {
+    if (!canLeaveFile()) return;
+    S.fileRef = $("#src-ref").value = "";
+    resetViewer();
+    S.files = [];
+    await loadFiles();
+    if (S.pid !== it.id || S.fileRef) return;
+  }
   switchTab("source");
-  await openFile(it.hit.file, it.hit.line);
+  await openFile(it.hit.file, it.hit.line, it.hit.text);
 });
 $("#btn-palette").onclick = () => openPalette();
 $("#palette").onclick = (e) => { if (e.target.id === "palette") closePalette(); };
 $("#pal-q").oninput = () => runPalette();
-["#pal-regex", "#pal-case"].forEach((x) => ($(x).onchange = () => runPalette(true)));
+["#pal-regex", "#pal-case", "#pal-word"].forEach((x) => ($(x).onchange = () => runPalette(true)));
 $("#pal-glob").onkeydown = (e) => { if (e.key === "Enter") runPalette(true); };
+$("#pal-glob").oninput = () => runPalette();
 $("#pal-q").onkeydown = (e) => {
+  if (e.isComposing || e.keyCode === 229) return;
   if (e.key === "Escape") { closePalette(); return; }
   if (e.key === "Tab") { e.preventDefault(); setPalMode(PAL.mode === "code" ? "projects" : "code"); runPalette(true); return; }
   if (e.key === "ArrowDown" || e.key === "ArrowUp") {
@@ -1672,11 +2237,13 @@ $("#pal-q").onkeydown = (e) => {
   }
   if (e.key === "Enter") {
     e.preventDefault();
-    if (PAL.mode === "code" && (!PAL.items.length || PAL.lastQ !== $("#pal-q").value)) { PAL.lastQ = $("#pal-q").value; runPalette(true); }
+    if (PAL.searching) return;
+    if (PAL.mode === "code" && !PAL.items.length) runPalette(true);
     else choosePal(PAL.index);
   }
 };
 document.addEventListener("keydown", (e) => {
+  if (e.isComposing || e.keyCode === 229) return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); openPalette(); }
   if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "f") { e.preventDefault(); openPalette("code"); }
   if (e.key === "Escape" && !$("#palette").hidden) closePalette();

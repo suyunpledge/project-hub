@@ -20,8 +20,14 @@ def destination_plan(snapshot: dict) -> list[dict]:
 
 
 def handoff(snapshot: dict) -> dict:
+    from . import core
     pid, token = snapshot["project"], snapshot["previewId"]
-    return {"reviewFragment": f"#{quote(pid, safe='')}:push:{token}",
+    fragment = f"#{quote(pid, safe='')}:push:{token}"
+    base_url = core.active_hub_url()
+    return {"reviewFragment": fragment,
+            "reviewUrl": base_url + fragment if base_url else None,
+            "desktopArguments": ["desktop", "--open", fragment],
+            "reviewArguments": {"project": "id:" + pid, "previewId": token, "statusOnly": True},
             "pushArguments": {"project": "id:" + pid, "branch": snapshot["branch"],
                               "remote": snapshot["remote"], "to": snapshot["target"], "previewId": token}}
 
@@ -49,14 +55,34 @@ def observe(original_hooks: Path, snapshot: dict, expected_tips: list | None):
         originals = original_hooks.iterdir() if original_hooks.is_dir() else ()
         scripts = {p.name: f"exec {_shell_path(p)} \"$@\"\n" for p in originals
                    if p.is_file() and not p.name.endswith(".sample") and os.access(p, os.X_OK)}
-        delegate = scripts.get("pre-push", "")
-        scripts["pre-push"] = f"cat > {updates} || exit 1\n" + check + (
-            f"exec < {updates}\n" + delegate if delegate else "")
+        hook_result = directory / "hook-result"
+        result_path = _shell_path(hook_result)
+        check_urls = ""
+        if len(snapshot["pushUrls"]) == 1:
+            # Git may have cached the transport's URL before repository config changed.
+            # Compare the complete current list, including newly appended push URLs.
+            remote = shlex.quote(snapshot["remote"])
+            check_urls = (
+                f'urls=$(git remote get-url --push --all -- {remote}) && test "$urls" = "$2" || '
+                f'{{ {{ echo push_urls; printf \'%s\\n\' "$urls"; }} > {result_path}; exit 1; }}\n'
+            )
+        script = f"cat > {updates} || exit 1\n" + check_urls + check
+        if "pre-push" in scripts:
+            delegate = _shell_path(original_hooks / "pre-push")
+            branch_ref = shlex.quote("refs/heads/" + snapshot["branch"])
+            script += (
+                f'{delegate} "$@" < {updates}\nhook_exit=$?\n'
+                f'{check_urls}'
+                f'test "$hook_exit" = 0 || {{ echo rejected > {result_path}; exit 1; }}\n'
+                f'head=$(git rev-parse --verify --quiet {branch_ref})\n'
+                f'test "$head" = {shlex.quote(snapshot["sha"])} || {{ echo local_sha > {result_path}; exit 1; }}\n'
+            )
+        scripts["pre-push"] = script
         for name, script in scripts.items():
             hook = hooks / name
             hook.write_bytes(("#!/bin/sh\n" + script).encode("utf-8"))
             hook.chmod(0o700)
-        yield ["-c", "core.hooksPath=" + hooks.as_posix()], directory / "observed.jsonl"
+        yield ["-c", "core.hooksPath=" + hooks.as_posix()], directory / "observed.jsonl", hook_result
 
 
 def _check(settings: Path, url: str) -> int:
@@ -67,19 +93,23 @@ def _check(settings: Path, url: str) -> int:
     if index >= len(snapshot["urlHashes"]) or url_hash(url) != snapshot["urlHashes"][index]:
         changes.append("push_urls")
     sha = snapshot["sha"]
-    tip = sha  # Git sends no update record for an up-to-date or already rejected ref.
+    # Empty input covers both an up-to-date ref and one Git has rejected locally.
+    # Git's porcelain result distinguishes them after the hook returns.
+    has_update = False
+    tip = None
     for line in sys.stdin.buffer:
+        has_update = True
         _, new, ref, old = line.decode("utf-8").rstrip("\n").split(" ")
         if new != sha or ref != "refs/heads/" + snapshot["target"]:
             changes.append("target")
         tip = old if old.strip("0") else None
     if snapshot["tips"] is not None:
-        if index >= len(snapshot["tips"]) or tip != snapshot["tips"][index]:
+        if index >= len(snapshot["tips"]) or (has_update and tip != snapshot["tips"][index]):
             changes.append("remote_tip")
-        head = subprocess.run(["git", "rev-parse", "--verify", "refs/heads/" + snapshot["branch"]],
-                              capture_output=True)
-        if head.stdout.strip() != sha.encode("ascii"):
-            changes.append("local_sha")
+    head = subprocess.run(["git", "rev-parse", "--verify", "refs/heads/" + snapshot["branch"]],
+                          capture_output=True)
+    if head.stdout.strip() != sha.encode("ascii"):
+        changes.append("local_sha")
     with log.open("a", encoding="utf-8") as out:
         out.write(json.dumps({"tip": tip, "changes": changes}) + "\n")
     return int(bool(changes))

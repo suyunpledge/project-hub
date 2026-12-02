@@ -70,15 +70,45 @@ python hub.py commit <项目> -b <分支> -m "说明" [文件 ...]
 
 推荐分支命名：`agent/<任务>`，用户在 Hub 网页的「历史」页按分支查看、合并。
 
+### 项目留言板
+
+用 `hub commit ... --goal "希望达成的目标"` 或 MCP `hub_commit` 的 `goal` 写明目标；省略时采用提交说明。
+Hub 在提交成功后从 Git 提交对象读取实际改动的路径（含删除），把目标、分支和 SHA 写入本项目的本地留言板。
+每个项目的 `留言板.jsonl` 保存在本机 Hub 数据目录中。提交回执中的 `board.path` 是文件的绝对路径。
+收到 `open_project_board` 时，将事件的 `openArguments` 传给 `hub_board`。也可执行
+`hub board <项目> --json` 核对最近 20 条留言。完整记录可直接用 UTF-8 打开。
+若回执带 `board.recorded=false`，提交已经成功。修复留言板写入问题后，把 `board.retryArguments` 交给
+`hub_board_record`，或用 `hub board <项目> --commit <sha> --goal "目标"` 补记。同一 SHA 保留第一条留言。
+
 ## 2.1 推送已提交的分支
+
+已初始化的 MCP 会话成功预演后会自动观察自己的待审核编号，约每 5 秒核对一次本地分支及各推送地址。
+本地提交、目标分支或地址变化，或工作树出现未解决的合并时，Agent 会收到 `notifications/message`，
+其中 `params.data.type` 为 `push_conflict`。检查事件中的项目、编号和目标，按 `locations` 打开对应文件。
+工作树冲突标出可识别的冲突标记行；提交差异中的行号对应 `revision` 指定的版本。每个比较最多列出 100 个文件，
+优先给出双方都动过的文件（`overlapFiles`），最多定位 12 个文件各 8 处改动。重叠路径需结合代码判断。
+需要远端提交内容时，Hub 尝试只读取该推送地址的提交对象；无法定位时会返回原因。
+会话结束或编号被替换后，原观察结束。命令行和 MCP 推送调用自身也会返回结构化的 `conflict`，可从该回执定位。
 
 ```
 python hub.py info <项目> --json
-python hub.py push <项目> -b agent/feature-x --remote origin --dry-run --json
-python hub.py push <项目> -b agent/feature-x --remote origin --preview-id <上一步的previewId> --json
+python hub.py push <项目> -b agent/feature-x --remote origin --dry-run --expect-sha <sha> --json
+python hub.py push-review <项目> --preview-id <上一步的previewId> --status-only --wait 30 --json
+python hub.py push <项目> --preview-id <上一步的previewId> --json
 ```
 
 `info` 的 `remoteTargets` 列出每个远端的推送地址。即使两个远端名称都有效，也可据此区分测试库和发布库。
+刚完成提交时，把 `hub_commit` 回执的 `nextPreviewArguments` 传给 `hub_push`，即可按登记 ID、实际分支和完整 SHA 预演。任务指定了远端或目标分支时，在这组参数中补上 `remote`、`to`。若回执给出 `nextPreviewHint`，先按提示确定分支。
+命令行使用 `--expect-sha <提交回执中的完整sha>`。
+预演回执附带逐地址的 `plan`，以及提交和文件范围、工作区未提交数、关联留言目标和目标远端权限组成的 `preflight`。
+本机 Hub 正在运行时，`reviewUrl` 直接打开该编号的审核页。如果它为 `null`，用同一数据目录运行回执中的
+`desktopArguments`，例如 `python hub.py desktop --open "#项目ID:push:预演编号"`。
+等待人工审核时，可使用 `--wait <秒数>`（MCP 参数 `waitSeconds`，最长 120 秒）阻塞等待状态离开 `pending`，一旦人工确认推送、退回意见或检测到冲突即刻返回，避免空转轮询；在线 MCP 会话还会自动收到 `push_review_declined`（含 `reviewNote`）或 `push_review_pushed` 通知。
+若另一位协作者推进了分支，`unexpected_local_sha` 会返回 `expectedSha` 和 `actualSha`，已有预演继续保留。
+先核对这两个提交，再决定要发布哪一个。
+等待人工审核时，把预演返回的 `reviewArguments` 原样传给 `hub_push_review`，即可只读查询状态和回执。
+正式推送时，项目和编号足以定位当次预演的分支、远端和目标分支。显式传入这些参数时仍会逐项核对。
+遇到 `reason=argument_mismatch` 时，通过 `reviewArguments` 核对原编号，确认目标正确后可沿用该编号。
 `--dry-run` 连接远端进行 Git 预演，返回的 `pushUrls`、`target` 和 `sha` 可用于核对。
 `remoteTips` 按推送地址的顺序列出目标分支的提交，`null` 表示分支尚不存在。
 将预演返回的 `reviewFragment` 接到当前 Hub 网页地址末尾，可直接打开该编号的「推送审核」页。
@@ -117,6 +147,8 @@ Agent 退出后，仍在执行写入的本地 Git 进程继续持有项目锁，
 如果这个编号已经成功推送，重复调用返回退出码 2 和 `preview_already_pushed`，附上原推送的 SHA、远端及分支。Agent 可据此结束本次任务。
 每个项目保存最近 64 个已替代或已成功推送的编号。查不到的编号返回 `preview_stale` 和 `reason=unknown`，需要重新预演。
 本地提交、推送地址或远端目标分支在预演后变化时，CLI 返回退出码 2 和 `code=preview_stale`。
+等待中的 Agent 或正式推送核实这些变化后，尚未写入的预演会显示 `status=stale`。
+审核页和 `hub_push_review` 保留当时的冲突定位。即使分支后来恢复到原 SHA，也要使用新预演编号。
 `changes` 用 `local_sha`、`push_urls`、`remote_tip` 标记以上变化，用 `preview_id` 标记编号失效。核对改动后重新运行 `--dry-run`，再用新编号推送。
 一个远端配置多个推送地址时，预演会先读取各地址的目标分支。`at_target` 表示该地址已是目标 SHA，`pending` 表示还需推送。
 正式推送成功的地址标为 `pushed`，Git 明确拒绝的标为 `rejected`。无法确认结果时标为 `unknown`，其余可读取地址仍分别列出。遇到竞争时，`changed` 标出发生变化的地址，`not_attempted` 标出中止后尚未推送的地址。
@@ -125,13 +157,19 @@ Agent 退出后，仍在执行写入的本地 Git 进程继续持有项目锁，
 如果变化发生在逐个写入期间，已写入的地址保留 `pushed` 状态，剩余未执行的地址标为 `not_attempted`。跨地址的推送按顺序执行。
 多地址正式推送遇到服务端拒绝时，Hub 会只读复查该地址。即使 Git 只给出通用拒绝原因，只要目标分支已偏离预演，Hub 就停止后续写入并返回 `preview_stale`。连接中断且无法确认写入结果时，也会暂停后续地址，保留 `unknown` 状态供核对。重新预演时，先前已写入且仍指向目标 SHA 的地址会显示为 `at_target`。
 如果 A 推送成功、B 的推送回执中断，Hub 会暂停 C 并只读检查 B。查到目标 SHA 时，B 显示 `at_target` 和 `verifiedAfterDisconnect=true`。若 B 仍离线，恢复连接后用原编号重试。在 A、B 都已到位而 C 仍待推的情况下，原编号返回 `push_partially_applied`（退出码 2），本次只做核对。重新预演并传回新编号后，只向 C 发送推送。
-省略 `-b` 时使用当前分支，目标默认为同名分支，可用 `--to <远端分支>` 指定。
-省略 `--remote` 时依次采用分支的 `pushRemote`、`remote.pushDefault`、分支的 `remote`，
+创建预演或直接推送时，省略 `-b` 会使用当前分支，目标默认为同名分支，可用 `--to <远端分支>` 指定。
+这两种情况下，省略 `--remote` 时依次采用分支的 `pushRemote`、`remote.pushDefault`、分支的 `remote`，
 再选 `origin` 或唯一远端。结果包含本地分支、远端、目标分支和完整提交 SHA。
 推送采用普通 Git 快进规则；远端拒绝时命令返回退出码 2。
 远端名拼错时，读取 `code=unknown_remote` 和 `availableRemotes`。
-遇到 `non_fast_forward` 时，先获取目标分支、比较并整合历史，再重新预演。
+遇到 `non_fast_forward` 时，核对回执中的项目、远端及目标分支，把完整的 `recovery.arguments` 传给 `hub_sync`。命令行采用回执中的 `recovery.cli`。
+恢复参数包含本地提交 SHA 和推送目标指纹。同步前若分支已移动，返回 `unexpected_local_sha`。远端、目标分支或推送地址列表与回执不符时返回 `destination_mismatch`。请核对目标后重新预演。能快进时直接快进；
+历史分叉时默认变基，本地提交的 SHA 会改变。指定 `--strategy merge` 或本地独有历史含合并提交时采用合并。
+同步会核对实际推送地址。如果镜像分歧，或更新会覆盖工作树中的未提交文件，先处理回执列出的地址或文件。
+代码合并冲突列在 `conflictingFiles` 中。成功后用 `nextPreviewArguments` 重新预演。
 其他拒绝或连接失败的说明在 `error` 和 `hint` 中。服务端钩子也可能在正式推送时拒绝更新。
+本地推送钩子拒绝时，回执给出 `pre_push_hook`。处理钩子报错后可用原编号重试。中断后用旧编号核实时，若某个已确认的地址又被回退或删除，回执会列出它最后确认的提交和当前提交，并要求重新预演。
+单地址推送时，若本地钩子执行期间改换或增加推送地址，Hub 会在写入前中止。回执的 `previewUrls` 和 `pushUrls` 分别给出预演时和当前的地址，凭据会隐藏。
 
 ## 3. 检查是否报错
 
@@ -167,12 +205,16 @@ python hub.py group "分组名" <项目> <项目> ...
 ## 6. 跨项目搜索代码与总览
 
 ```
-python hub.py grep "关键字" [项目 ...] [--group G] [--tag T] [--glob "*.py"] [--regex] [--case] [--max 50] --json
+python hub.py grep "关键字" [项目 ...] [--group G] [--tag T] [--glob "*.py"] [--word] [--regex] [--case] [--max 50] --json
 python hub.py overview [--group G] --json     # 每个项目的分支、未提交改动、↑领先/↓落后、最近提交、远端
 ```
 
-`find` 按相关度排序（名称精确 > 前缀 > 名称包含 > 标签 > 备注 > 路径）；精确匹配不到时返回模糊匹配，
-结果带 `fuzzy: true`，请核对后再用。
+`find` 支持全半角、驼峰名称和路径分隔符。直接匹配排在前面，缩写或近似拼写候选带有 `fuzzy: true`。
+用 `find --strict` 或 MCP `hub_search(strict=true)` 只取直接匹配。选定项目后可沿用回执里的 `id:` 引用。
+
+`grep --word` 或 MCP `hub_grep(wholeWord=true)` 按完整标识符匹配。例如搜索 `run` 时会跳过 `runner` 和
+`run_app`。Git 工作树和普通目录都支持逐行 Python 正则。回执中的行号和字符列号从 1 开始；
+每项目超过 `--max` 行时标记 `truncated`，读取失败或超时的项目会带 `error`。
 
 ## 7. 登记管理
 

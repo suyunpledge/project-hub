@@ -144,7 +144,7 @@ def main() -> None:
     # smoke test the staged app with the bundled runtime before packaging
     r = subprocess.run([str(payload / "runtime" / "python.exe"), str(payload / "app" / "hub.py"), "--help"],
                        capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if r.returncode or any(command not in r.stdout for command in ("mcp", "push-review")):
+    if r.returncode or any(command not in r.stdout for command in ("mcp", "push-review", "sync")):
         sys.exit(f"打包后的程序无法用内置 Python 运行：\n{r.stdout}\n{r.stderr}")
 
     zip_dir(payload, BUILD / "payload.zip")

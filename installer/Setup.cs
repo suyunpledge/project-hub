@@ -5,6 +5,7 @@
 //   ProjectHub-Setup.exe /S [/D=<dir>]   silent install (CI / testing)
 //   Uninstall.exe /uninstall [/S]        remove (copied into the install folder)
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -38,9 +39,16 @@ static class Setup
         get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ProjectHub"); }
     }
 
+    [DllImport("user32.dll")]
+    static extern bool SetProcessDPIAware();
+
+    [DllImport("shcore.dll")]
+    static extern int SetProcessDpiAwareness(int awareness);
+
     [STAThread]
     static int Main(string[] args)
     {
+        try { SetProcessDpiAwareness(2); } catch { try { SetProcessDPIAware(); } catch { } }
         bool silent = false, uninstall = false, shortcuts = true, path = true, register = true;
         string dir = null;
         foreach (string a in args)
@@ -57,7 +65,7 @@ static class Setup
         Application.SetCompatibleTextRenderingDefault(false);
         try
         {
-            if (uninstall) return Uninstall(silent, dir);
+            if (uninstall) return Uninstall(silent, dir, shortcuts, path, register);
             if (silent)
             {
                 Install(dir ?? DefaultDir, shortcuts, shortcuts, path, null, register);
@@ -76,45 +84,59 @@ static class Setup
 
     // ------------------------------------------------------------------ install
 
-    public static void Install(string dir, bool desktop, bool startMenu, bool addPath, Action<int, string> progress, bool register = true)
+    static readonly string[] ProgramItems = { "app", "runtime", "hub.cmd", "ProjectHub.exe", "Uninstall.exe" };
+
+    static bool IsInstallation(string dir)
     {
-        if (progress == null) progress = delegate { };
+        return File.Exists(Path.Combine(dir, "app", ".installed")) &&
+            (File.Exists(Path.Combine(dir, "app", "hub.py")) || File.Exists(Path.Combine(dir, "Uninstall.exe")));
+    }
+
+    static string InstallDir(string dir)
+    {
         dir = Path.GetFullPath(dir);
+        string root = Path.GetPathRoot(dir);
+        dir = dir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string data = Path.GetFullPath(DataDir).TrimEnd('\\');
+        if (dir.Equals(root.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase) ||
+            data.Equals(dir, StringComparison.OrdinalIgnoreCase) ||
+            data.StartsWith(dir + "\\", StringComparison.OrdinalIgnoreCase) ||
+            dir.StartsWith(data + "\\", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("请选择独立的程序目录，项目登记数据需要保存在单独的位置。");
+        return dir;
+    }
+
+    public static void Install(string dir, bool desktop, bool startMenu, bool addPath, Action<int, string> progress,
+                               bool register = true, CancellationToken cancellation = default(CancellationToken))
+    {
+        using (var guard = new SetupLock())
+            InstallLocked(InstallDir(dir), desktop, startMenu, addPath, progress ?? delegate { }, register, cancellation);
+    }
+
+    sealed class SetupLock : IDisposable
+    {
+        readonly Mutex mutex = new Mutex(false, @"Local\ProjectHub-Setup");
+        public SetupLock()
+        {
+            try { if (mutex.WaitOne(TimeSpan.FromSeconds(20))) return; }
+            catch (AbandonedMutexException) { return; }
+            mutex.Dispose();
+            throw new InvalidOperationException("另一个安装或卸载操作正在运行，请稍后重试。");
+        }
+        public void Dispose() { mutex.ReleaseMutex(); mutex.Dispose(); }
+    }
+
+    static void InstallLocked(string dir, bool desktop, bool startMenu, bool addPath,
+                              Action<int, string> progress, bool register, CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
         Directory.CreateDirectory(dir);
+        if (!IsInstallation(dir) && Directory.GetFileSystemEntries(dir).Length > 0)
+            throw new InvalidOperationException("此目录已有其他文件，请选择空目录或现有的 Project Hub 安装目录。");
         progress(3, "检查是否有正在运行的 Project Hub…");
         EnsureNotRunning(dir);
-
-        // remove the previous program files (data lives elsewhere and is kept)
-        foreach (string sub in new[] { "app", "runtime" })
-        {
-            string p = Path.Combine(dir, sub);
-            if (Directory.Exists(p)) Directory.Delete(p, true);
-        }
-
-        progress(8, "解压程序文件…");
-        using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("payload.zip"))
-        using (ZipArchive zip = new ZipArchive(s, ZipArchiveMode.Read))
-        {
-            int n = 0, total = zip.Entries.Count;
-            foreach (ZipArchiveEntry e in zip.Entries)
-            {
-                string target = Path.GetFullPath(Path.Combine(dir, e.FullName));
-                if (!target.StartsWith(dir, StringComparison.OrdinalIgnoreCase)) continue; // zip-slip guard
-                if (e.FullName.EndsWith("/")) { Directory.CreateDirectory(target); continue; }
-                Directory.CreateDirectory(Path.GetDirectoryName(target));
-                e.ExtractToFile(target, true);
-                n++;
-                if (n % 20 == 0 || n == total) progress(8 + 72 * n / Math.Max(1, total), "解压程序文件… " + n + "/" + total);
-            }
-        }
-        File.WriteAllText(Path.Combine(dir, "app", ".installed"), Version);
-        Directory.CreateDirectory(Path.Combine(DataDir, "data"));
-
-        progress(84, "安装卸载程序…");
-        string self = Assembly.GetExecutingAssembly().Location;
+        InstallPayload(dir, progress, cancellation);
         string uninstaller = Path.Combine(dir, "Uninstall.exe");
-        if (!string.Equals(Path.GetFullPath(self), uninstaller, StringComparison.OrdinalIgnoreCase))
-            File.Copy(self, uninstaller, true);
 
         progress(88, "创建快捷方式…");
         string exe = Path.Combine(dir, "ProjectHub.exe");
@@ -143,13 +165,84 @@ static class Setup
         progress(100, "安装完成");
     }
 
+    static void InstallPayload(string dir, Action<int, string> progress, CancellationToken cancellation)
+    {
+        string stage = Path.Combine(dir, ".projecthub-" + Guid.NewGuid().ToString("N"));
+        string backup = Path.Combine(stage, "previous");
+        Directory.CreateDirectory(backup);
+        bool keepBackup = false;
+        try
+        {
+            progress(8, "解压程序文件…");
+            using (Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("payload.zip"))
+            using (ZipArchive zip = new ZipArchive(stream, ZipArchiveMode.Read))
+            {
+                int n = 0;
+                foreach (ZipArchiveEntry entry in zip.Entries)
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    string target = Path.GetFullPath(Path.Combine(stage, entry.FullName));
+                    if (!target.StartsWith(stage + "\\", StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("安装包中的路径无效。");
+                    if (entry.FullName.EndsWith("/")) Directory.CreateDirectory(target);
+                    else
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(target));
+                        entry.ExtractToFile(target);
+                    }
+                    if (++n % 20 == 0 || n == zip.Entries.Count)
+                        progress(8 + 72 * n / zip.Entries.Count, "解压程序文件… " + n + "/" + zip.Entries.Count);
+                }
+            }
+            foreach (string item in new[] { @"app\hub.py", @"runtime\python.exe", @"runtime\pythonw.exe", "ProjectHub.exe", "hub.cmd" })
+                if (!File.Exists(Path.Combine(stage, item))) throw new InvalidDataException("安装包缺少 " + item);
+            File.WriteAllText(Path.Combine(stage, "app", ".installed"), Version);
+            File.Copy(Assembly.GetExecutingAssembly().Location, Path.Combine(stage, "Uninstall.exe"));
+            cancellation.ThrowIfCancellationRequested();
+            progress(84, "正在替换程序文件…");
+            List<string> saved = new List<string>(), installed = new List<string>();
+            try
+            {
+                foreach (string item in ProgramItems)
+                {
+                    string dest = Path.Combine(dir, item);
+                    if (File.Exists(dest) || Directory.Exists(dest))
+                    {
+                        MoveItem(dest, Path.Combine(backup, item));
+                        saved.Add(item);
+                    }
+                    MoveItem(Path.Combine(stage, item), dest);
+                    installed.Add(item);
+                }
+            }
+            catch
+            {
+                keepBackup = true;
+                foreach (string item in installed) MoveItem(Path.Combine(dir, item), Path.Combine(stage, item));
+                foreach (string item in saved) MoveItem(Path.Combine(backup, item), Path.Combine(dir, item));
+                keepBackup = false;
+                throw;
+            }
+        }
+        finally
+        {
+            if (!keepBackup) Directory.Delete(stage, true);
+        }
+    }
+
+    static void MoveItem(string source, string dest)
+    {
+        if (Directory.Exists(source)) Directory.Move(source, dest);
+        else File.Move(source, dest);
+    }
+
     static void EnsureNotRunning(string dir)
     {
         string runtime = Path.Combine(dir, "runtime");
         if (!Directory.Exists(runtime)) return;
         for (int attempt = 0; ; attempt++)
         {
-            string probe = runtime + ".probe";
+            string probe = runtime + ".probe-" + Guid.NewGuid().ToString("N");
             try
             {
                 Directory.Move(runtime, probe);   // fails while any file inside is in use
@@ -209,14 +302,15 @@ static class Setup
 
     static void AddToPath(string dir)
     {
-        using (RegistryKey env = Registry.CurrentUser.OpenSubKey("Environment", true))
+        using (RegistryKey env = Registry.CurrentUser.CreateSubKey("Environment"))
         {
-            string path = (string)env.GetValue("Path", "", RegistryValueOptions.DoNotExpandEnvironmentNames);
+            string path = env.GetValue("Path", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+            RegistryValueKind kind = path == null ? RegistryValueKind.String : env.GetValueKind("Path");
+            path = path ?? "";
             foreach (string part in path.Split(';'))
                 if (part.TrimEnd('\\').Equals(dir.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) return;
-            string kind = env.GetValueKind("Path") == RegistryValueKind.ExpandString ? "x" : "s";
             string updated = string.IsNullOrEmpty(path) ? dir : path.TrimEnd(';') + ";" + dir;
-            env.SetValue("Path", updated, kind == "x" ? RegistryValueKind.ExpandString : RegistryValueKind.String);
+            env.SetValue("Path", updated, kind);
         }
         BroadcastEnvChange();
     }
@@ -226,16 +320,11 @@ static class Setup
         using (RegistryKey env = Registry.CurrentUser.OpenSubKey("Environment", true))
         {
             if (env == null) return;
-            string path = (string)env.GetValue("Path", "", RegistryValueOptions.DoNotExpandEnvironmentNames);
-            StringBuilder sb = new StringBuilder();
-            foreach (string part in path.Split(';'))
-            {
-                if (part.Length == 0 || part.TrimEnd('\\').Equals(dir.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) continue;
-                if (sb.Length > 0) sb.Append(';');
-                sb.Append(part);
-            }
-            RegistryValueKind kind = env.GetValueKind("Path");
-            env.SetValue("Path", sb.ToString(), kind == RegistryValueKind.ExpandString ? kind : RegistryValueKind.String);
+            string path = env.GetValue("Path", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+            if (string.IsNullOrEmpty(path)) return;
+            var parts = new List<string>(path.Split(';'));
+            if (parts.RemoveAll(p => p.TrimEnd('\\').Equals(dir, StringComparison.OrdinalIgnoreCase)) == 0) return;
+            env.SetValue("Path", string.Join(";", parts), env.GetValueKind("Path"));
         }
         BroadcastEnvChange();
     }
@@ -259,24 +348,33 @@ static class Setup
 
     // ------------------------------------------------------------------ uninstall
 
-    static int Uninstall(bool silent, string dir)
+    static int Uninstall(bool silent, string dir, bool shortcuts, bool path, bool register)
     {
         string self = Assembly.GetExecutingAssembly().Location;
-        if (dir == null)
+        dir = InstallDir(dir ?? Path.GetDirectoryName(self));
+        if (Path.GetDirectoryName(self).Equals(dir, StringComparison.OrdinalIgnoreCase))
         {
-            dir = Path.GetDirectoryName(self);
+            if (!IsInstallation(dir)) throw new InvalidOperationException("未找到 Project Hub 安装目录。");
             // the uninstaller lives inside the folder it deletes: re-run from a temp copy
             string temp = Path.Combine(Path.GetTempPath(), "ProjectHub-Uninstall-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".exe");
             File.Copy(self, temp, true);
-            Process.Start(new ProcessStartInfo(temp, "/uninstall /D=\"" + dir + "\"" + (silent ? " /S" : "")) { UseShellExecute = false });
+            Process.Start(new ProcessStartInfo(temp, "/uninstall /D=\"" + dir + "\"" + (silent ? " /S" : "") +
+                (shortcuts ? "" : " /NOSHORTCUTS") + (path ? "" : " /NOPATH") + (register ? "" : " /NOREG")) { UseShellExecute = false });
             return 0;
         }
+        using (var guard = new SetupLock())
+            return UninstallLocked(silent, dir, shortcuts, path, register);
+    }
+
+    static int UninstallLocked(bool silent, string dir, bool shortcuts, bool path, bool register)
+    {
+        if (!IsInstallation(dir)) throw new InvalidOperationException("此目录不是 Project Hub 的安装目录。");
         bool removeData = false;
         if (!silent)
         {
             if (MessageBox.Show("确定要卸载 Project Hub 吗？", AppName, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
                 return 1;
-            removeData = MessageBox.Show("同时删除已登记的项目列表和设置吗？\n（只删除 Project Hub 自己的记录，你的项目文件不会受影响。选“否”可在重装后继续使用。）",
+            removeData = MessageBox.Show("同时删除本机 Hub 的项目登记、留言板、审核历史和设置吗？\n选“否”可在重装后继续使用这些记录。",
                 AppName, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
         }
         try { EnsureNotRunning(dir); }
@@ -285,20 +383,42 @@ static class Setup
             if (!silent) MessageBox.Show(e.Message, AppName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return 1;
         }
-        foreach (string lnk in new[] {
+        // Leave user-created files next to the managed program components in place.
+        string retired = Path.Combine(dir, ".projecthub-remove-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(retired);
+        var moved = new List<string>();
+        try
+        {
+            foreach (string item in ProgramItems)
+            {
+                string entry = Path.Combine(dir, item);
+                if (!Directory.Exists(entry) && !File.Exists(entry)) continue;
+                MoveItem(entry, Path.Combine(retired, item));
+                moved.Add(item);
+            }
+        }
+        catch
+        {
+            foreach (string item in moved) MoveItem(Path.Combine(retired, item), Path.Combine(dir, item));
+            Directory.Delete(retired);
+            throw;
+        }
+        Directory.Delete(retired, true);
+        if (Directory.GetFileSystemEntries(dir).Length == 0) Directory.Delete(dir);
+        if (shortcuts) foreach (string lnk in new[] {
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), AppName + ".lnk"),
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), AppName + ".lnk") })
             if (File.Exists(lnk) && PointsInto(lnk, dir)) File.Delete(lnk);  // never touch someone else's shortcut
-        RemoveFromPath(dir);
-        Registry.CurrentUser.DeleteSubKeyTree(UninstallKey, false);
-        for (int i = 0; i < 5 && Directory.Exists(dir); i++)
+        if (path) RemoveFromPath(dir);
+        if (register)
         {
-            try { Directory.Delete(dir, true); }
-            catch (IOException) { Thread.Sleep(700); }
-            catch (UnauthorizedAccessException) { Thread.Sleep(700); }
+            string registered;
+            using (RegistryKey k = Registry.CurrentUser.OpenSubKey(UninstallKey))
+                registered = k == null ? null : k.GetValue("InstallLocation") as string;
+            if (string.Equals(dir, registered, StringComparison.OrdinalIgnoreCase))
+                Registry.CurrentUser.DeleteSubKeyTree(UninstallKey, false);
         }
-        if (removeData && Directory.Exists(DataDir))
-            try { Directory.Delete(DataDir, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        if (removeData && Directory.Exists(DataDir)) Directory.Delete(DataDir, true);
         if (!silent) MessageBox.Show("Project Hub 已卸载。", AppName, MessageBoxButtons.OK, MessageBoxIcon.Information);
         return 0;
     }
@@ -308,52 +428,162 @@ static class Setup
 
 class SetupForm : Form
 {
-    static readonly Color Bg = Color.FromArgb(15, 17, 26);
-    static readonly Color Card = Color.FromArgb(24, 28, 42);
-    static readonly Color Line = Color.FromArgb(44, 50, 72);
-    static readonly Color Fg = Color.FromArgb(227, 231, 242);
-    static readonly Color Muted = Color.FromArgb(133, 144, 171);
-    static readonly Color Accent = Color.FromArgb(109, 140, 255);
-    static readonly Color Accent2 = Color.FromArgb(160, 110, 250);
+    internal static readonly Color Bg = Color.FromArgb(9, 13, 27);
+    internal static readonly Color Card = Color.FromArgb(17, 24, 45);
+    internal static readonly Color CardHover = Color.FromArgb(24, 34, 62);
+    internal static readonly Color Line = Color.FromArgb(44, 58, 96);
+    internal static readonly Color Fg = Color.FromArgb(236, 241, 255);
+    internal static readonly Color Muted = Color.FromArgb(142, 156, 190);
+    internal static readonly Color Accent = Color.FromArgb(99, 134, 255);
+    internal static readonly Color Accent2 = Color.FromArgb(168, 108, 252);
+    internal static readonly Color OkColor = Color.FromArgb(52, 211, 153);
+    internal static readonly Color WarnColor = Color.FromArgb(251, 191, 36);
 
+    [DllImport("dwmapi.dll")]
+    static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    readonly float scale;
     readonly Panel welcome = new Panel(), working = new Panel(), done = new Panel();
     readonly TextBox dirBox = new TextBox();
-    readonly CheckBox desktop = new CheckBox(), startMenu = new CheckBox(), addPath = new CheckBox(), launch = new CheckBox();
-    readonly Label status = new Label(), gitNote = new Label();
+    readonly ModernCheck desktop = new ModernCheck(), startMenu = new ModernCheck(), addPath = new ModernCheck(), launch = new ModernCheck();
+    readonly Label status = new Label(), pctLabel = new Label(), gitNote = new Label();
     readonly ProgressBarLite bar = new ProgressBarLite();
+    readonly Panel stepHeader = new Panel();
     readonly Image logo;
+    readonly ModernButton cancelWorking = new ModernButton();
+    CancellationTokenSource installCancellation;
+    bool closeAfterCancel;
     string installedDir;
+    int currentStep = 0;
+
+    int S(int px) { return (int)Math.Round(px * scale); }
 
     public SetupForm()
     {
-        Text = "安装 " + Setup.AppName;
+        using (Graphics g = CreateGraphics())
+            scale = Math.Max(1f, g.DpiX / 96f);
+
+        AutoScaleMode = AutoScaleMode.None;
+        Text = "安装 " + Setup.AppName + " " + Setup.Version;
         Font = new Font("Microsoft YaHei UI", 9.5f);
-        ClientSize = new Size(720, 440);
+        ClientSize = new Size(S(760), S(480));
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Bg;
         ForeColor = Fg;
+        DoubleBuffered = true;
         try { Icon = Icon.ExtractAssociatedIcon(Assembly.GetExecutingAssembly().Location); } catch { }
         using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("logo.png"))
-            logo = s != null ? Image.FromStream(s) : null;
+            if (s != null) using (Image img = Image.FromStream(s)) logo = new Bitmap(img);
 
-        Panel side = new Panel { Dock = DockStyle.Left, Width = 230 };
+        ApplyDarkChrome();
+
+        Panel side = new Panel { Dock = DockStyle.Left, Width = S(244) };
+        EnableDoubleBuffer(side);
         side.Paint += PaintSide;
         Controls.Add(side);
 
+        stepHeader.Location = new Point(S(244), 0);
+        stepHeader.Size = new Size(S(516), S(54));
+        stepHeader.BackColor = Bg;
+        EnableDoubleBuffer(stepHeader);
+        stepHeader.Paint += PaintSteps;
+        Controls.Add(stepHeader);
+
         foreach (Panel p in new[] { welcome, working, done })
         {
-            p.Location = new Point(230, 0);
-            p.Size = new Size(490, 440);
+            p.Location = new Point(S(244), S(54));
+            p.Size = new Size(S(516), S(426));
             p.BackColor = Bg;
+            EnableDoubleBuffer(p);
             Controls.Add(p);
         }
         BuildWelcome();
         BuildWorking();
         BuildDone();
-        Show(welcome);
+        ShowStep(welcome, 0);
+        FormClosing += delegate(object sender, FormClosingEventArgs e) {
+            if (installCancellation != null && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                closeAfterCancel = true;
+                CancelInstall();
+            }
+        };
         Shown += delegate { dirBox.SelectionStart = 0; dirBox.SelectionLength = 0; ActiveControl = null; };
+    }
+
+    static void EnableDoubleBuffer(Control c)
+    {
+        try
+        {
+            typeof(Control).InvokeMember("DoubleBuffered",
+                BindingFlags.SetProperty | BindingFlags.Instance | BindingFlags.NonPublic,
+                null, c, new object[] { true });
+        }
+        catch { }
+    }
+
+    void ApplyDarkChrome()
+    {
+        try
+        {
+            int dark = 1;
+            if (DwmSetWindowAttribute(Handle, 20, ref dark, 4) != 0)
+                DwmSetWindowAttribute(Handle, 19, ref dark, 4);
+            int caption = (27 << 16) | (13 << 8) | 9; // COLORREF 0x00BBGGRR for #090d1b
+            DwmSetWindowAttribute(Handle, 35, ref caption, 4);
+            int round = 2; // DWMWCP_ROUND
+            DwmSetWindowAttribute(Handle, 33, ref round, 4);
+        }
+        catch { }
+    }
+
+    internal static GraphicsPath RoundRect(Rectangle r, int radius)
+    {
+        GraphicsPath path = new GraphicsPath();
+        int d = Math.Max(2, radius * 2);
+        path.AddArc(r.X, r.Y, d, d, 180, 90);
+        path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
+
+    void PaintSteps(object sender, PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+        string[] labels = { "1  安装配置", "2  部署运行环境", "3  安装完成" };
+        int x = S(34), y = S(18);
+        using (Font f = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Bold))
+        {
+            for (int i = 0; i < labels.Length; i++)
+            {
+                bool active = i == currentStep;
+                bool passed = i < currentStep;
+                SizeF sz = g.MeasureString(labels[i], f);
+                Rectangle pill = new Rectangle(x, y, (int)sz.Width + S(20), S(24));
+                Color fill = active ? Color.FromArgb(52, Accent) : passed ? Color.FromArgb(32, OkColor) : Color.FromArgb(18, 25, 46);
+                Color border = active ? Color.FromArgb(150, Accent) : passed ? Color.FromArgb(110, OkColor) : Line;
+                Color textCol = active ? Color.White : passed ? OkColor : Muted;
+                using (GraphicsPath gp = RoundRect(pill, S(12)))
+                using (SolidBrush br = new SolidBrush(fill))
+                using (Pen pen = new Pen(border, 1f))
+                {
+                    g.FillPath(br, gp);
+                    g.DrawPath(pen, gp);
+                }
+                using (SolidBrush tb = new SolidBrush(textCol))
+                    g.DrawString(labels[i], f, tb, x + S(10), y + (S(24) - sz.Height) / 2f);
+                x = pill.Right + S(10);
+            }
+        }
+        using (Pen sep = new Pen(Color.FromArgb(32, 42, 72), 1f))
+            g.DrawLine(sep, S(34), stepHeader.Height - 1, stepHeader.Width - S(34), stepHeader.Height - 1);
     }
 
     void PaintSide(object sender, PaintEventArgs e)
@@ -361,86 +591,107 @@ class SetupForm : Form
         Control c = (Control)sender;
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        using (LinearGradientBrush b = new LinearGradientBrush(c.ClientRectangle, Color.FromArgb(30, 32, 78), Color.FromArgb(58, 24, 82), 70f))
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+        using (LinearGradientBrush b = new LinearGradientBrush(c.ClientRectangle, Color.FromArgb(18, 24, 58), Color.FromArgb(36, 18, 64), 68f))
             g.FillRectangle(b, c.ClientRectangle);
         using (GraphicsPath glow = new GraphicsPath())
         {
-            glow.AddEllipse(-80, 230, 300, 300);
+            glow.AddEllipse(S(-70), S(240), S(310), S(310));
             using (PathGradientBrush pb = new PathGradientBrush(glow))
             {
-                pb.CenterColor = Color.FromArgb(90, 109, 140, 255);
-                pb.SurroundColors = new[] { Color.FromArgb(0, 109, 140, 255) };
+                pb.CenterColor = Color.FromArgb(88, 99, 134, 255);
+                pb.SurroundColors = new[] { Color.FromArgb(0, 99, 134, 255) };
                 g.FillPath(pb, glow);
             }
         }
-        if (logo != null) g.DrawImage(logo, 32, 46, 72, 72);
-        using (Font big = new Font("Microsoft YaHei UI", 17f, FontStyle.Bold))
-            g.DrawString("Project Hub", big, Brushes.White, 28, 136);
-        using (Brush m = new SolidBrush(Color.FromArgb(200, 205, 225)))
+        if (logo != null) g.DrawImage(logo, S(30), S(38), S(64), S(64));
+        using (Font big = new Font("Microsoft YaHei UI", 16.5f, FontStyle.Bold))
+            g.DrawString("Project Hub", big, Brushes.White, S(28), S(118));
+        using (Brush m = new SolidBrush(Color.FromArgb(196, 206, 234)))
         {
-            g.DrawString("本机项目仓库", Font, m, 31, 172);
-            g.DrawString("版本 " + Setup.Version, Font, m, 31, 400);
+            g.DrawString("本机项目与 Agent 协作中枢", Font, m, S(30), S(152));
+            g.DrawString("版本 v" + Setup.Version + " · 内置 Python 3.12", new Font("Microsoft YaHei UI", 8.5f), m, S(30), c.Height - S(38));
         }
-        string[] points = { "分组管理本机项目", "跨分支提交与推送", "运行与实时检查", "一键发布到 GitHub", "Agent 通过 MCP 调用" };
+        string[] points = {
+            "分组管理与跨项目秒搜代码",
+            "不切换工作区提交任意分支",
+            "Agent 推送预演与可视化审核",
+            "内存级无损同步远端分支",
+            "运行诊断与一键发布 GitHub"
+        };
         using (Brush dot = new SolidBrush(Accent))
-        using (Brush t = new SolidBrush(Color.FromArgb(225, 228, 240)))
+        using (Brush glowDot = new SolidBrush(Color.FromArgb(55, Accent)))
+        using (Brush t = new SolidBrush(Color.FromArgb(228, 234, 248)))
+        using (Font pf = new Font("Microsoft YaHei UI", 9f))
             for (int i = 0; i < points.Length; i++)
             {
-                g.FillEllipse(dot, 33, 225 + i * 30, 7, 7);
-                g.DrawString(points[i], Font, t, 47, 218 + i * 30);
+                int py = S(204) + i * S(32);
+                g.FillEllipse(glowDot, S(28), py + S(2), S(13), S(13));
+                g.FillEllipse(dot, S(31), py + S(5), S(7), S(7));
+                g.DrawString(points[i], pf, t, S(46), py);
             }
+        using (Pen border = new Pen(Color.FromArgb(42, 56, 94), 1f))
+            g.DrawLine(border, c.Width - 1, 0, c.Width - 1, c.Height);
     }
 
     Label Heading(Panel p, string text, int y)
     {
-        Label l = new Label { Text = text, Font = new Font("Microsoft YaHei UI", 15f, FontStyle.Bold), ForeColor = Fg, AutoSize = true, Location = new Point(34, y) };
+        Label l = new Label { Text = text, Font = new Font("Microsoft YaHei UI", 14.5f, FontStyle.Bold), ForeColor = Fg, AutoSize = true, Location = new Point(S(34), S(y)) };
         p.Controls.Add(l);
         return l;
     }
 
     Label Note(Panel p, string text, int y, int h)
     {
-        Label l = new Label { Text = text, ForeColor = Muted, Location = new Point(36, y), Size = new Size(420, h) };
+        Label l = new Label { Text = text, ForeColor = Muted, Location = new Point(S(36), S(y)), Size = new Size(S(444), S(h)) };
         p.Controls.Add(l);
         return l;
     }
 
-    CheckBox Check(Panel p, CheckBox c, string text, int y)
+    ModernCheck Check(Panel p, ModernCheck c, string text, int y)
     {
-        c.Text = text; c.Checked = true; c.ForeColor = Fg; c.AutoSize = true; c.Location = new Point(36, y);
-        c.FlatStyle = FlatStyle.Standard;  // System style ignores ForeColor (unreadable on dark)
-        c.UseVisualStyleBackColor = false;
-        c.BackColor = Bg;
+        c.Text = text;
+        c.Checked = true;
+        c.ScaleFactor = scale;
+        c.Location = new Point(S(36), S(y));
+        c.Size = new Size(S(444), S(26));
         p.Controls.Add(c);
         return c;
     }
 
-    Button MakeButton(string text, bool primary)
+    ModernButton MakeButton(string text, bool primary)
     {
-        Button b = new Button { Text = text, Size = new Size(118, 36), FlatStyle = FlatStyle.Flat, Cursor = Cursors.Hand };
-        b.FlatAppearance.BorderSize = primary ? 0 : 1;
-        b.FlatAppearance.BorderColor = Line;
-        b.BackColor = primary ? Accent : Card;
-        b.ForeColor = primary ? Color.White : Fg;
-        b.Font = new Font("Microsoft YaHei UI", 9.5f, primary ? FontStyle.Bold : FontStyle.Regular);
-        return b;
+        return new ModernButton { Text = text, Primary = primary, ScaleFactor = scale, Size = new Size(S(120), S(36)) };
     }
 
     void BuildWelcome()
     {
-        Heading(welcome, "欢迎安装 Project Hub", 40);
-        Note(welcome, "把散落在电脑里的项目登记到一处：按分组管理、浏览源码与分支、提交与推送、运行并实时检查错误。", 82, 44);
+        Heading(welcome, "欢迎安装 Project Hub", 16);
+        Note(welcome, "将散落在本机的代码仓库统一登记管理，支持源码审阅、跨分支提交、运行诊断，以及面向 Agent 的安全推送预演与审核工作台。", 52, 42);
 
-        Label l = new Label { Text = "安装位置", ForeColor = Muted, AutoSize = true, Location = new Point(36, 140) };
+        Label l = new Label { Text = "安装目录（仅当前用户，无需管理员权限）", ForeColor = Muted, AutoSize = true, Location = new Point(S(36), S(104)) };
         welcome.Controls.Add(l);
+
+        Panel dirWrap = new Panel { Location = new Point(S(36), S(126)), Size = new Size(S(346), S(32)), BackColor = Card };
+        dirWrap.Paint += delegate (object s, PaintEventArgs e)
+        {
+            using (Pen pen = new Pen(dirBox.Focused ? Accent : Line, 1f))
+                e.Graphics.DrawRectangle(pen, 0, 0, dirWrap.Width - 1, dirWrap.Height - 1);
+        };
         dirBox.Text = Setup.DefaultDir;
-        dirBox.Location = new Point(36, 162);
-        dirBox.Size = new Size(316, 26);
-        dirBox.BackColor = Card; dirBox.ForeColor = Fg; dirBox.BorderStyle = BorderStyle.FixedSingle;
-        welcome.Controls.Add(dirBox);
-        Button browse = MakeButton("浏览…", false);
-        browse.Size = new Size(86, 27);
-        browse.Location = new Point(360, 161);
+        dirBox.Location = new Point(S(8), S(6));
+        dirBox.Width = S(330);
+        dirBox.BackColor = Card;
+        dirBox.ForeColor = Fg;
+        dirBox.BorderStyle = BorderStyle.None;
+        dirBox.GotFocus += delegate { dirWrap.Invalidate(); };
+        dirBox.LostFocus += delegate { dirWrap.Invalidate(); };
+        dirWrap.Controls.Add(dirBox);
+        welcome.Controls.Add(dirWrap);
+
+        ModernButton browse = MakeButton("浏览…", false);
+        browse.Size = new Size(S(90), S(32));
+        browse.Location = new Point(S(390), S(126));
         browse.Click += delegate
         {
             using (FolderBrowserDialog d = new FolderBrowserDialog { Description = "选择安装位置", SelectedPath = dirBox.Text })
@@ -448,25 +699,46 @@ class SetupForm : Form
         };
         welcome.Controls.Add(browse);
 
-        Check(welcome, desktop, "创建桌面快捷方式", 204);
-        Check(welcome, startMenu, "添加到开始菜单", 232);
-        Check(welcome, addPath, "添加 hub 命令（供 Agent 在终端调用）", 260);
+        Check(welcome, desktop, "创建桌面快捷方式", 172);
+        Check(welcome, startMenu, "添加到开始菜单", 200);
+        Check(welcome, addPath, "将 hub 命令加入用户 PATH（供 Agent 与终端直接调用）", 228);
 
-        gitNote.Location = new Point(36, 296);
-        gitNote.Size = new Size(420, 40);
+        Panel infoCard = new Panel { Location = new Point(S(36), S(264)), Size = new Size(S(444), S(82)), BackColor = Card };
         bool git = HasGit();
-        gitNote.ForeColor = git ? Color.FromArgb(110, 220, 170) : Color.FromArgb(251, 191, 36);
-        gitNote.Text = git ? "✓ 已检测到 Git。" : "⚠ 没有检测到 Git。Project Hub 的分支、提交和推送功能需要 Git，\n   可在 git-scm.com 下载安装（安装后无需重装本程序）。";
-        welcome.Controls.Add(gitNote);
+        infoCard.Paint += delegate (object s, PaintEventArgs e)
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (Pen p = new Pen(git ? Color.FromArgb(80, OkColor) : Color.FromArgb(110, WarnColor), 1f))
+                e.Graphics.DrawRectangle(p, 0, 0, infoCard.Width - 1, infoCard.Height - 1);
+            using (SolidBrush stripe = new SolidBrush(git ? OkColor : WarnColor))
+                e.Graphics.FillRectangle(stripe, 0, 0, S(3), infoCard.Height);
+        };
+        gitNote.Location = new Point(S(14), S(10));
+        gitNote.Size = new Size(S(420), S(32));
+        gitNote.BackColor = Card;
+        gitNote.ForeColor = git ? OkColor : WarnColor;
+        gitNote.Text = git ? "✓ 环境就绪：已检测到本机 Git，分支提交与 Agent 推送审核可直接使用。" : "⚠ 未检测到 Git：请稍后从 git-scm.com 安装 Git（安装后无需重装本程序）。";
+        infoCard.Controls.Add(gitNote);
 
-        Note(welcome, "安装到当前用户，无需管理员权限。已登记的项目保存在 %LOCALAPPDATA%\\ProjectHub，重装或升级不会丢失。", 342, 40);
+        Label dataHint = new Label
+        {
+            Text = "项目登记与留言板保存在 %LOCALAPPDATA%\\ProjectHub，升级或重装均完整保留。",
+            ForeColor = Muted,
+            BackColor = Card,
+            Location = new Point(S(14), S(46)),
+            Size = new Size(S(420), S(28)),
+            Font = new Font("Microsoft YaHei UI", 8.5f),
+        };
+        infoCard.Controls.Add(dataHint);
+        welcome.Controls.Add(infoCard);
 
-        Button install = MakeButton("安装", true);
-        install.Location = new Point(338, 386);
+        ModernButton install = MakeButton("立即安装", true);
+        install.Location = new Point(S(360), S(368));
         install.Click += delegate { StartInstall(); };
         welcome.Controls.Add(install);
-        Button cancel = MakeButton("取消", false);
-        cancel.Location = new Point(212, 386);
+
+        ModernButton cancel = MakeButton("取消", false);
+        cancel.Location = new Point(S(230), S(368));
         cancel.Click += delegate { Close(); };
         welcome.Controls.Add(cancel);
         AcceptButton = install;
@@ -474,23 +746,49 @@ class SetupForm : Form
 
     void BuildWorking()
     {
-        Heading(working, "正在安装…", 40);
-        bar.Location = new Point(36, 120);
-        bar.Size = new Size(420, 10);
+        Heading(working, "正在部署 Project Hub…", 28);
+        Note(working, "正在解压独立 Python 运行时、桌面启动器与 MCP 服务组件，请稍候。", 66, 32);
+
+        bar.Location = new Point(S(36), S(124));
+        bar.Size = new Size(S(444), S(12));
         working.Controls.Add(bar);
-        status.ForeColor = Muted;
-        status.Location = new Point(36, 142);
-        status.Size = new Size(420, 40);
+
+        status.ForeColor = Fg;
+        status.Location = new Point(S(36), S(148));
+        status.Size = new Size(S(360), S(28));
         working.Controls.Add(status);
+
+        pctLabel.ForeColor = Accent;
+        pctLabel.Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
+        pctLabel.TextAlign = ContentAlignment.TopRight;
+        pctLabel.Location = new Point(S(400), S(148));
+        pctLabel.Size = new Size(S(80), S(28));
+        working.Controls.Add(pctLabel);
+        cancelWorking.Text = "取消安装";
+        cancelWorking.ScaleFactor = scale;
+        cancelWorking.Size = new Size(S(120), S(36));
+        cancelWorking.Location = new Point(S(360), S(368));
+        cancelWorking.Click += delegate { CancelInstall(); };
+        working.Controls.Add(cancelWorking);
+    }
+
+    void CancelInstall()
+    {
+        if (installCancellation == null) return;
+        cancelWorking.Enabled = false;
+        installCancellation.Cancel();
+        status.Text = bar.Value < 84 ? "正在取消，请稍候…" : "正在完成安装，请稍候…";
     }
 
     void BuildDone()
     {
-        Heading(done, "安装完成", 40);
-        Note(done, "Project Hub 已安装。可以从桌面或开始菜单打开。\n\nAgent 可在终端使用 hub 命令（新开的终端生效），或在 Project Hub 的「GitHub」设置里复制 MCP 配置，让 Claude Code / Codex 直接调用。", 84, 110);
-        Check(done, launch, "现在打开 Project Hub", 210);
-        Button finish = MakeButton("完成", true);
-        finish.Location = new Point(338, 386);
+        Heading(done, "安装完成，准备就绪", 24);
+        Note(done, "Project Hub 桌面端与命令行已部署完毕。\n\n• 桌面与开始菜单可直接启动无控制台的桌面窗口\n• Agent 可在新终端中运行 hub 命令，或在「GitHub」设置里一键复制 Claude Code / Codex 的 MCP 配置", 66, 118);
+        Check(done, launch, "立即启动 Project Hub 桌面端", 204);
+
+        ModernButton finish = MakeButton("完成并启动", true);
+        finish.Location = new Point(S(360), S(368));
+        launch.CheckedChanged += delegate { finish.Text = launch.Checked ? "完成并启动" : "完成"; };
         finish.Click += delegate
         {
             if (launch.Checked && installedDir != null)
@@ -500,11 +798,13 @@ class SetupForm : Form
         done.Controls.Add(finish);
     }
 
-    void Show(Panel p)
+    void ShowStep(Panel p, int step)
     {
+        currentStep = step;
         welcome.Visible = p == welcome;
         working.Visible = p == working;
         done.Visible = p == done;
+        stepHeader.Invalidate();
     }
 
     static bool HasGit()
@@ -519,13 +819,23 @@ class SetupForm : Form
 
     void StartInstall()
     {
+        if (installCancellation != null) return;
         string dir = dirBox.Text.Trim();
         if (dir.Length == 0 || !Path.IsPathRooted(dir))
         {
             MessageBox.Show(this, "请选择一个完整的安装路径。", Setup.AppName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
-        Show(working);
+        installCancellation = new CancellationTokenSource();
+        CancellationToken token = installCancellation.Token;
+        closeAfterCancel = false;
+        bar.Value = 0;
+        pctLabel.Text = "";
+        status.Text = "";
+        cancelWorking.Enabled = true;
+        IButtonControl installButton = AcceptButton;
+        AcceptButton = null;
+        ShowStep(working, 1);
         bool d = desktop.Checked, s = startMenu.Checked, p = addPath.Checked;
         Thread t = new Thread(delegate ()
         {
@@ -533,22 +843,157 @@ class SetupForm : Form
             {
                 Setup.Install(dir, d, s, p, delegate (int pct, string msg)
                 {
-                    BeginInvoke((Action)delegate { bar.Value = pct; status.Text = msg; });
-                });
+                    BeginInvoke((Action)delegate {
+                        bar.Value = pct;
+                        if (!token.IsCancellationRequested || pct >= 84) status.Text = msg;
+                        pctLabel.Text = pct + "%";
+                        if (pct >= 84) cancelWorking.Enabled = false;
+                    });
+                }, true, token);
                 installedDir = Path.GetFullPath(dir);
-                BeginInvoke((Action)delegate { Show(done); AcceptButton = null; });
+                BeginInvoke((Action)delegate {
+                    installCancellation.Dispose(); installCancellation = null;
+                    if (closeAfterCancel) Close(); else ShowStep(done, 2);
+                });
             }
             catch (Exception e)
             {
                 BeginInvoke((Action)delegate
                 {
-                    MessageBox.Show(this, "安装没有完成：\n" + e.Message, Setup.AppName, MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    Show(welcome);
+                    installCancellation.Dispose(); installCancellation = null;
+                    if (!(e is OperationCanceledException))
+                        MessageBox.Show(this, "安装没有完成：\n" + e.Message, Setup.AppName, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    if (closeAfterCancel) { Close(); return; }
+                    AcceptButton = installButton;
+                    ShowStep(welcome, 0);
                 });
             }
         });
         t.IsBackground = true;
         t.Start();
+    }
+}
+
+class ModernCheck : Control
+{
+    bool isChecked = true;
+    bool hovered = false;
+    public float ScaleFactor = 1f;
+    public event EventHandler CheckedChanged;
+
+    public bool Checked
+    {
+        get { return isChecked; }
+        set { if (isChecked != value) { isChecked = value; Invalidate(); if (CheckedChanged != null) CheckedChanged(this, EventArgs.Empty); } }
+    }
+
+    public ModernCheck()
+    {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.Selectable, true);
+        Cursor = Cursors.Hand;
+        BackColor = SetupForm.Bg;
+        ForeColor = SetupForm.Fg;
+    }
+
+    protected override void OnMouseEnter(EventArgs e) { hovered = true; Invalidate(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { hovered = false; Invalidate(); base.OnMouseLeave(e); }
+    protected override void OnClick(EventArgs e) { Checked = !Checked; Focus(); base.OnClick(e); }
+    protected override void OnKeyDown(KeyEventArgs e) { if (e.KeyCode == Keys.Space) { Checked = !Checked; e.Handled = true; } base.OnKeyDown(e); }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+        int box = (int)Math.Round(17 * ScaleFactor);
+        int top = (Height - box) / 2;
+        Rectangle r = new Rectangle(1, top, box, box);
+        using (GraphicsPath gp = SetupForm.RoundRect(r, (int)Math.Round(4 * ScaleFactor)))
+        {
+            if (isChecked)
+            {
+                using (LinearGradientBrush br = new LinearGradientBrush(r, SetupForm.Accent, SetupForm.Accent2, 45f))
+                    g.FillPath(br, gp);
+                using (Pen checkPen = new Pen(Color.White, Math.Max(1.8f, 1.9f * ScaleFactor)))
+                {
+                    checkPen.StartCap = LineCap.Round;
+                    checkPen.EndCap = LineCap.Round;
+                    checkPen.LineJoin = LineJoin.Round;
+                    PointF p1 = new PointF(r.X + box * 0.24f, r.Y + box * 0.52f);
+                    PointF p2 = new PointF(r.X + box * 0.44f, r.Y + box * 0.72f);
+                    PointF p3 = new PointF(r.X + box * 0.78f, r.Y + box * 0.30f);
+                    g.DrawLines(checkPen, new[] { p1, p2, p3 });
+                }
+            }
+            else
+            {
+                using (SolidBrush br = new SolidBrush(hovered ? SetupForm.CardHover : SetupForm.Card))
+                    g.FillPath(br, gp);
+                using (Pen pen = new Pen(hovered ? SetupForm.Accent : SetupForm.Line, 1.2f))
+                    g.DrawPath(pen, gp);
+            }
+        }
+        using (SolidBrush tb = new SolidBrush(hovered ? Color.White : ForeColor))
+        {
+            SizeF sz = g.MeasureString(Text, Font);
+            g.DrawString(Text, Font, tb, box + (int)Math.Round(10 * ScaleFactor), (Height - sz.Height) / 2f);
+        }
+    }
+}
+
+class ModernButton : Button
+{
+    public bool Primary;
+    public float ScaleFactor = 1f;
+    bool hovered;
+    bool pressed;
+
+    public ModernButton()
+    {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
+        FlatStyle = FlatStyle.Flat;
+        Cursor = Cursors.Hand;
+    }
+
+    protected override void OnMouseEnter(EventArgs e) { hovered = true; Invalidate(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { hovered = false; pressed = false; Invalidate(); base.OnMouseLeave(e); }
+    protected override void OnMouseDown(MouseEventArgs mevent) { pressed = true; Invalidate(); base.OnMouseDown(mevent); }
+    protected override void OnMouseUp(MouseEventArgs mevent) { pressed = false; Invalidate(); base.OnMouseUp(mevent); }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+        g.Clear(SetupForm.Bg);
+        Rectangle r = new Rectangle(0, 0, Width - 1, Height - 1);
+        int rad = (int)Math.Round(8 * ScaleFactor);
+        using (GraphicsPath gp = SetupForm.RoundRect(r, rad))
+        {
+            if (Primary)
+            {
+                Color c1 = pressed ? Color.FromArgb(84, 118, 238) : hovered ? Color.FromArgb(118, 150, 255) : SetupForm.Accent;
+                Color c2 = pressed ? Color.FromArgb(146, 90, 234) : hovered ? Color.FromArgb(184, 126, 255) : SetupForm.Accent2;
+                using (LinearGradientBrush br = new LinearGradientBrush(r, c1, c2, 135f))
+                    g.FillPath(br, gp);
+                using (Pen hi = new Pen(Color.FromArgb(90, 255, 255, 255), 1f))
+                    g.DrawPath(hi, gp);
+            }
+            else
+            {
+                using (SolidBrush br = new SolidBrush(hovered ? SetupForm.CardHover : SetupForm.Card))
+                    g.FillPath(br, gp);
+                using (Pen pen = new Pen(hovered ? Color.FromArgb(130, SetupForm.Accent) : SetupForm.Line, 1f))
+                    g.DrawPath(pen, gp);
+            }
+        }
+        using (Font f = new Font("Microsoft YaHei UI", 9.5f, Primary ? FontStyle.Bold : FontStyle.Regular))
+        using (SolidBrush tb = new SolidBrush(!Enabled ? SetupForm.Muted : Primary || hovered ? Color.White : SetupForm.Fg))
+        using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+        {
+            g.DrawString(Text, f, tb, new RectangleF(0, 0, Width, Height), sf);
+        }
+        if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g, Rectangle.Inflate(r, -3, -3), ForeColor, BackColor);
     }
 }
 
@@ -561,11 +1006,24 @@ class ProgressBarLite : Control
     {
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        using (SolidBrush track = new SolidBrush(Color.FromArgb(35, 42, 62))) g.FillRectangle(track, ClientRectangle);
-        int w = Width * value / 100;
-        if (w > 0)
+        g.Clear(SetupForm.Bg);
+        Rectangle r = new Rectangle(0, 0, Width - 1, Height - 1);
+        int rad = Math.Max(2, Height / 2);
+        using (GraphicsPath trackPath = SetupForm.RoundRect(r, rad))
+        using (SolidBrush track = new SolidBrush(Color.FromArgb(26, 35, 62)))
+        using (Pen border = new Pen(SetupForm.Line, 1f))
+        {
+            g.FillPath(track, trackPath);
+            g.DrawPath(border, trackPath);
+        }
+        int w = (Width - 2) * value / 100;
+        if (w > 4)
+        {
+            Rectangle fillRect = new Rectangle(1, 1, w, Height - 2);
+            using (GraphicsPath fillPath = SetupForm.RoundRect(fillRect, Math.Max(2, (Height - 2) / 2)))
             using (LinearGradientBrush b = new LinearGradientBrush(new Rectangle(0, 0, Math.Max(1, Width), Height),
-                Color.FromArgb(109, 140, 255), Color.FromArgb(192, 132, 252), 0f))
-                g.FillRectangle(b, 0, 0, w, Height);
+                SetupForm.Accent, SetupForm.Accent2, 0f))
+                g.FillPath(b, fillPath);
+        }
     }
 }

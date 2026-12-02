@@ -21,6 +21,7 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 
 from . import core
 
@@ -233,7 +234,37 @@ def require(grant: str) -> None:
 # ---------------------------------------------------------------- git credentials for push
 
 def _is_github(url: str) -> bool:
-    return bool(re.match(r"^(https://([^@/]*@)?github\.com/|git@github\.com:|ssh://git@github\.com/)", url))
+    if "://" in url:
+        try:
+            parsed = urlsplit(url)
+            return parsed.scheme in {"https", "http", "git", "ssh", "git+ssh", "ssh+git"} and (
+                (parsed.hostname or "").rstrip(".").lower() in {"github.com", "ssh.github.com"})
+        except ValueError:
+            return False
+    return bool(re.match(r"^(?:[^/@:\\]+@)?(?:ssh\.)?github\.com\.?:[^:]", url, re.I))
+
+
+def push_auth_info(urls: list[str]) -> dict:
+    """Describe whether an MCP Agent is currently authorized to push to ``urls``."""
+    if not any(_is_github(u) for u in urls):
+        return {"requiresGithubGrant": False, "agentPushAllowed": True}
+    st = status(verify=False)
+    if not st["connected"]:
+        return {
+            "requiresGithubGrant": True,
+            "agentPushAllowed": False,
+            "code": "github_not_connected",
+            "reason": "尚未在 Project Hub 连接 GitHub；可将审核链接交给用户在桌面端确认推送，或请用户先连接 GitHub。",
+        }
+    if not st["grants"].get("push"):
+        return {
+            "requiresGithubGrant": True,
+            "agentPushAllowed": False,
+            "code": "github_not_granted",
+            "login": st.get("login"),
+            "reason": "用户尚未授权 Agent 直接推送到 GitHub。请使用 reviewUrl 或 desktopArguments 打开「推送审核」。",
+        }
+    return {"requiresGithubGrant": True, "agentPushAllowed": True, "login": st.get("login")}
 
 
 def push_env(path: str) -> dict:
@@ -335,7 +366,8 @@ def publish(ref: str, repo_name: str | None = None, private: bool | None = None,
         url = info["cloneUrl"]
         core.git(path, "remote", "add", remote, url)
     result = core.push_project(p, branch, remote, None, False, None)
-    full = re.sub(r"^.*github\.com[/:]", "", url).removesuffix(".git")
+    repo_path = urlsplit(url).path if "://" in url else url.partition(":")[2]
+    full = repo_path.strip("/").removesuffix(".git")
     return {"project": p["id"], "repo": full, "url": f"https://github.com/{full}", "remote": remote,
             "branch": branch, "sha": result.get("sha"), "created": bool(created),
             "upToDate": result.get("upToDate"), "upstreamSet": result.get("upstreamSet")}

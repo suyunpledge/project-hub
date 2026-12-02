@@ -10,22 +10,44 @@ from . import core
 
 
 def _quick_status(p: dict) -> dict:
-    """Cheap per-project status for the overview (one git call per project)."""
+    """Read worktree, latest commit and preferred remote for an overview row."""
     root = p["path"]
     row = {"id": p["id"], "ref": "id:" + p["id"], "name": p["name"], "group": p["group"],
            "tags": p.get("tags", []), "pinned": bool(p.get("pinned")), "path": root,
            "exists": os.path.isdir(root), "git": False}
     if not row["exists"]:
         return row
-    r = subprocess.run(["git", "-c", "core.quotepath=false", "-C", root, "status", "--porcelain=v2",
-                        "--branch", "-uno" if os.environ.get("HUB_FAST_STATUS") else "-unormal"],
-                       capture_output=True, creationflags=core.NO_WINDOW, timeout=30)
+    row["git"] = None  # Unknown until status succeeds or Git identifies a non-repository.
+    try:
+        _read_overview_status(row)
+    except subprocess.TimeoutExpired:
+        row["statusError"] = "读取 Git 状态超时，请稍后刷新。"
+    except OSError as exc:
+        row["statusError"] = f"无法调用 Git：{exc}"
+    return row
+
+
+def _read_overview_status(row: dict) -> None:
+    deadline = time.monotonic() + 10
+
+    def run(*args):
+        return core._run_git(row["path"], "--no-optional-locks", *args, timeout=max(0, deadline - time.monotonic()))
+
+    r = run("status", "--porcelain=v2", "--branch", "--ahead-behind",
+            "-uno" if os.environ.get("HUB_FAST_STATUS") else "-unormal")
     if r.returncode:
-        return row
+        if b"not a git repository" in r.stderr:
+            row["git"] = False
+        else:
+            row["statusError"] = f"Git 未能读取工作区状态（退出码 {r.returncode}）。"
+        return
     row["git"] = True
     row.update(branch="", ahead=0, behind=0, changes=0, upstream=None)
+    has_commit = True
     for line in r.stdout.decode("utf-8", "replace").splitlines():
-        if line.startswith("# branch.head "):
+        if line == "# branch.oid (initial)":
+            has_commit = False
+        elif line.startswith("# branch.head "):
             row["branch"] = line[14:]
         elif line.startswith("# branch.upstream "):
             row["upstream"] = line[18:]
@@ -34,21 +56,28 @@ def _quick_status(p: dict) -> dict:
             row["ahead"], row["behind"] = int(a), -int(b)
         elif line and not line.startswith("#"):
             row["changes"] += 1
-    last = subprocess.run(["git", "-C", root, "log", "-1", "--format=%ct\x1f%s"], capture_output=True,
-                          creationflags=core.NO_WINDOW, timeout=30)
-    if last.returncode == 0 and last.stdout.strip():
+    if has_commit:
+        last = run("log", "-1", "--no-show-signature", "--format=%ct\x1f%s")
         ts, _, subject = last.stdout.decode("utf-8", "replace").strip().partition("\x1f")
-        row["lastCommit"] = {"time": int(ts), "subject": subject}
-    remotes = subprocess.run(["git", "-C", root, "remote", "get-url", "origin"], capture_output=True,
-                             creationflags=core.NO_WINDOW, timeout=30)
-    if remotes.returncode == 0:
-        row["remote"] = core._display_url(remotes.stdout.decode("utf-8", "replace").strip())
-    return row
+        if not last.returncode and ts.isdigit():
+            row["lastCommit"] = {"time": int(ts), "subject": subject}
+        else:
+            row["statusError"] = "未能读取最近一次提交。"
+    remotes = run("remote", "-v")
+    if remotes.returncode:
+        row["statusError"] = f"读取 Git 远端配置失败（退出码 {remotes.returncode}）。"
+        return
+    for line in remotes.stdout.decode("utf-8", "replace").splitlines():
+        name, sep, value = line.partition("\t")
+        if sep and (name == "origin" or not row.get("remote")):
+            row["remote"] = core._display_url(value.rsplit(" (", 1)[0])
+            if name == "origin":
+                break
 
 
 def overview(group: str | None = None) -> dict:
     """Status of every registered project: branch, uncommitted changes, ahead/behind, last commit."""
-    reg = core.load_registry()
+    reg = core.load_catalog()
     projects = reg["projects"]
     if group:
         g = core.find_group(reg, group)
@@ -58,12 +87,19 @@ def overview(group: str | None = None) -> dict:
     t0 = time.time()
     with ThreadPoolExecutor(max_workers=8) as pool:
         rows = list(pool.map(_quick_status, projects))
+    for r in rows:
+        pending = core.active_preview_summary(r["id"], warm_only=True)
+        if pending:
+            r["pendingPush"] = pending
     rows.sort(key=lambda r: (not r["pinned"], -(r.get("lastCommit") or {}).get("time", 0), r["id"]))
     summary = {
         "projects": len(rows), "missing": sum(not r["exists"] for r in rows),
         "dirty": sum(bool(r.get("changes")) for r in rows), "ahead": sum(bool(r.get("ahead")) for r in rows),
-        "behind": sum(bool(r.get("behind")) for r in rows), "noRemote": sum(r["git"] and not r.get("remote") for r in rows),
-        "notGit": sum(r["exists"] and not r["git"] for r in rows),
+        "behind": sum(bool(r.get("behind")) for r in rows),
+        "pendingReviews": sum(bool(r.get("pendingPush")) for r in rows),
+        "noRemote": sum(r["git"] is True and not r.get("remote") and not r.get("statusError") for r in rows),
+        "notGit": sum(r["exists"] and r["git"] is False for r in rows),
+        "unavailable": sum("statusError" in r for r in rows),
     }
     return {"summary": summary, "projects": rows, "seconds": round(time.time() - t0, 2)}
 
