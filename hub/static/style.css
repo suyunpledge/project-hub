@@ -118,6 +118,7 @@ code, pre { font-family: var(--mono); }
 .muted { color: var(--muted); }
 .spacer { flex: 1; }
 .hint { color: var(--muted); font-size: 12px; margin: 2px 0; }
+#commit-review-reason { overflow-wrap: anywhere; }
 
 /* ---------------------------------------------------------------- sidebar */
 #sidebar { width: var(--side-w, 276px); min-width: 224px; max-width: 420px; flex: none; background: rgba(8, 13, 27, .74);
@@ -322,6 +323,8 @@ code, pre { font-family: var(--mono); }
 
 /* tree */
 .tree { flex: 1; overflow: auto; padding: 6px 4px; font-size: 12.5px; }
+.source-pages { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 8px; font-size: 12px; }
+.viewer .source-pages { position: sticky; top: 0; left: 0; background: var(--panel-solid); }
 .tnode { padding: 3.5px 8px; cursor: pointer; white-space: nowrap; display: flex; gap: 6px; align-items: center;
   border-radius: 7px; margin: 1px 2px; transition: background .12s; }
 .tnode:hover { background: rgba(165, 192, 255, .07); }

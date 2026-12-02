@@ -69,6 +69,9 @@ hub mcp-config     # 输出带本机实际路径的 Claude Code 命令、Codex �
 MCP 工具：`hub_search` `hub_grep` `hub_overview` `hub_info` `hub_status` `hub_commit` `hub_check`
 `hub_run` `hub_push` `hub_push_review` `hub_sync` `hub_board` `hub_board_record` `github_status` `github_create_repo` `github_publish_project`。
 Agent 提交后可直接用回执中的 `nextPreviewArguments` 预演指定提交。推送遇到分叉时，恢复回执会绑定本地提交、远端、目标分支和推送地址；同步前或重新预演时发现目标已经变化，Hub 会停下来提示核对。
+多个 Agent 同时提交时，Hub 会按 Git 仓库协调写入。Agent 可传 `expectedHead` 和文件列表来保护自己的编辑基线；其他 Agent 只改了不同文件时可继续提交，文件重叠时返回具体路径。重复执行可用 `ifChanged` 获取无改动回执。
+网络工程使用 `--request-id` 或 MCP 的 `requestId` 标识一笔提交。断网恢复后，按原编号和参数重试可核实原 SHA。桌面提交页会保留待核对的请求，已准备的提交仍受原目标分支检查保护。
+大型工程可按页浏览源码、变更和提交历史。源码筛选覆盖整个文件列表，历史翻页固定在打开时的提交，超大差异会显示截断提示。Agent 可用 `hub_status` 的 `changeLimit` 获取部分变更和准确总数。
 安装版可点击「Agent」查看适合当前项目的 PowerShell 命令。首次审核时，让 Agent 把预演返回的 `reviewFragment` 接在当前 Project Hub 地址后，在运行 Hub 的电脑上打开。确认前核对项目、目标分支和每个推送地址。退回意见和各地址的推送结果都可以用原预演编号查询。命令行用法见 [AGENTS.md](AGENTS.md)。
 
 ## 安全

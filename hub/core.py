@@ -20,7 +20,7 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from copy import deepcopy
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -251,6 +251,11 @@ def _path_key(path: str) -> str:
     return os.path.normcase(os.path.realpath(path))
 
 
+def _registered_path_key(project):
+    # Canonical network paths are captured while the share is reachable.
+    return project.get("networkPath") or _path_key(project["path"])
+
+
 def find_project(ref: str, *, prefer_id: bool = False) -> dict:
     """Look a project up by id, name, or path."""
     return deepcopy(_resolve_project(_project_catalog()["projects"], ref, prefer_id=prefer_id))
@@ -274,10 +279,15 @@ def _resolve_project(projects: list[dict], ref: str, *, prefer_id: bool = False)
         options = "\n".join(f"  {p['ref']}  [{p['group']}]  {p['path']}" for p in candidates)
         raise HubError(f"「{ref}」匹配多个项目，请按分组和路径选择项目引用：\n{options}",
                        code="ambiguous_project", candidates=candidates)
+    # Resolve the registered spelling without probing possibly disconnected storage.
+    lexical = os.path.normcase(os.path.abspath(os.path.expanduser(ref)))
+    for p in projects:
+        if lexical in (os.path.normcase(os.path.normpath(p["path"])), p.get("networkPath")):
+            return p
     if os.path.exists(ref):
         norm = _path_key(ref)
         for p in projects:
-            if _path_key(p["path"]) == norm:
+            if _registered_path_key(p) == norm:
                 return p
     raise HubError(f"找不到项目：{ref}")
 
@@ -319,7 +329,7 @@ def register_projects(paths: list[str], group: str = "default", *, name: str | N
         return [], []
     selected, added = [], []
     with transaction() as reg:
-        known = {_path_key(p["path"]): p for p in reversed(reg["projects"])}
+        known = {_registered_path_key(p): p for p in reversed(reg["projects"])}
         ids = {p["id"] for p in reg["projects"]}
         for path in paths:
             full = os.path.abspath(os.path.expanduser(path))
@@ -327,7 +337,8 @@ def register_projects(paths: list[str], group: str = "default", *, name: str | N
                 raise HubError(f"目录不存在：{full}")
             key = _path_key(full)
             proj = known.get(key)
-            if proj is None:
+            new_project = proj is None
+            if new_project:
                 gid = _existing_group_id(reg, group_id) if group_id is not None else ensure_group(reg, group)
                 label = name or os.path.basename(full)
                 det = detect(full)
@@ -338,9 +349,25 @@ def register_projects(paths: list[str], group: str = "default", *, name: str | N
                 known[key] = proj
                 reg["projects"].append(proj)
                 added.append(proj["id"])
+            if is_network_worktree(full, resolved=key):
+                proj["networkWorktree"] = True
+                proj["networkPath"] = key
+                if new_project:
+                    git_root = _network_git_root(full, key)
+                    if git_root:
+                        proj["networkGitRoot"] = git_root
             board.ensure(proj)
             selected.append(proj)
     return selected, added
+
+
+def remember_network_worktree(project):
+    """Upgrade an older registration while its network mount is identifiable."""
+    with transaction() as reg:
+        for item in reg["projects"]:
+            if item["id"] == project["id"] and item["path"] == project["path"]:
+                item["networkWorktree"] = True
+                break
 
 
 def _existing_group_id(reg: dict, gid: str) -> str:
@@ -570,6 +597,44 @@ def detect(path: str) -> dict:
 _git_extra = threading.local()
 
 
+def is_network_worktree(path, *, resolved=None):
+    from . import network_commit as network
+    return network.is_network_path(path) or (
+        resolved is not None and os.path.normcase(path) != resolved and network.is_network_path(resolved))
+
+
+def _network_git_root(path, resolved):
+    # Bind a containing repository only while explicitly registering an online project.
+    # Non-Git folders may still be registered and subsequently initialized at their own root.
+    try:
+        probe = _run_git(path, "rev-parse", "--show-toplevel", timeout=5)
+        reported = probe.stdout.decode("utf-8", "surrogateescape").rstrip("\r\n")
+        if probe.returncode == 0 and os.path.isabs(reported):
+            root = _path_key(reported)
+            if os.path.commonpath((root, resolved)) == root and (root == resolved or is_network_worktree(root)):
+                return root
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def network_commit(kwargs):
+    from . import network_commit as network
+    return network.submit(kwargs)
+
+
+def _begin_repository_mutation():
+    admit = getattr(_git_extra, "admit_network_write", None)
+    if admit:
+        admit()
+
+
+def start_network_finalizer(receipt):
+    """Hand a confirmed commit to bounded network receipt/board maintenance."""
+    handoff = getattr(_git_extra, "finish_network_commit", None)
+    return handoff(receipt) if handoff else True
+
+
 @contextmanager
 def git_environment(extra: dict | None):
     """Add environment variables to every git call made by this thread (e.g. push credentials).
@@ -586,6 +651,10 @@ def _run_git(path: str, *args: str, env: dict | None = None,
              input: str | None = None, lock_fd: int | None = None, timeout: float | None = None) -> subprocess.CompletedProcess:
     full_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C.UTF-8",
                 **(getattr(_git_extra, "env", None) or {}), **(env or {})}
+    # A disconnected Git process preparing only a private index/immutable objects
+    # must not retain the repository-wide lock after its supervising worker exits.
+    if lock_fd is None and not getattr(_git_extra, "private_network_prepare", False):
+        lock_fd = getattr(_git_extra, "write_lock_fd", None)
     with push_lock.child_options(lock_fd) as options:
         return subprocess.run(["git", "-c", "core.quotepath=false", "-C", path, *args],
                               stdin=subprocess.DEVNULL if input is None else None,
@@ -606,6 +675,12 @@ def git(path: str, *args: str, env: dict | None = None, check: bool = True,
 
 
 def is_git(path: str) -> bool:
+    if getattr(_git_extra, "admit_network_write", None):
+        result = _run_git(path, "rev-parse", "--is-inside-work-tree")
+        if result.returncode or result.stdout.strip() != b"true":
+            raise HubError("网络工作树已无法核实，请恢复原仓库的连接后使用原请求编号重试。",
+                           code="repository_unavailable", committed=False, retryWithSameRequestId=True)
+        return True
     return subprocess.run(["git", "-C", path, "rev-parse", "--is-inside-work-tree"],
                           capture_output=True, creationflags=NO_WINDOW).returncode == 0
 
@@ -641,6 +716,78 @@ def _stale_preview(changes: list[str], context: dict) -> HubError:
         message += f"请检查 {context['remote']}/{context['target']} 的最新历史。"
     return HubError(message + hint,
                     code="preview_stale", changes=changes, hint=hint, **context)
+
+
+def _checkout_identity(path: str) -> dict:
+    # symbolic-ref also works on an unborn named branch.
+    ref = git(path, "symbolic-ref", "--quiet", "HEAD", check=False).strip()
+    if ref:
+        return {"branch": ref.removeprefix("refs/heads/")}
+    sha = git(path, "rev-parse", "--verify", "--quiet", "HEAD", check=False).strip() or None
+    if sha is None and getattr(_git_extra, "admit_network_write", None):
+        raise HubError("网络仓库的检出位置不可读，请恢复连接后使用原请求编号重试。",
+                       code="repository_unavailable", committed=False, retryWithSameRequestId=True)
+    return {"detachedSha": sha}
+
+
+def _verify_network_git_root(path, expected):
+    probe = _run_git(path, "rev-parse", "--show-toplevel")
+    actual = probe.stdout.decode("utf-8", "surrogateescape").rstrip("\r\n")
+    if probe.returncode or not os.path.isabs(actual) or _path_key(actual) != expected:
+        raise HubError("网络工程所在的 Git 根目录与登记记录不符。请恢复原仓库，子工程可在联网时明确重定位。",
+                       code="repository_unavailable", committed=False, retryWithSameRequestId=True)
+
+
+@contextmanager
+def _repository_write_lock(path: str, *, preserve_checkout: bool = False, expected_root=None):
+    """Serialize local Git writers, including linked worktrees and independent Hub registries."""
+    admit = getattr(_git_extra, "admit_network_write", None)
+    subproject = admit and expected_root and _path_key(path) != expected_root
+    lock_root = expected_root if subproject else path
+    if subproject:
+        # A new nested repository must not receive this monorepo's lock file.
+        _verify_network_git_root(path, expected_root)
+    common = git(lock_root, "rev-parse", "--git-common-dir", check=False).strip()
+    if not common:
+        if getattr(_git_extra, "admit_network_write", None):
+            raise HubError("无法访问网络仓库的 Git 目录。恢复连接后请用原请求编号重试。",
+                           code="repository_unavailable", committed=False, retryWithSameRequestId=True)
+        raise HubError("该项目还不是 Git 仓库，先初始化。")
+    # Git may keep running a hook or publishing a ref after the Agent process exits.
+    # Passing this lock to that Git process keeps other writers waiting until it exits.
+    directory = Path(lock_root) / common
+    key = _path_key(directory)
+    checkout = _checkout_identity(path) if preserve_checkout else None
+    inherited = os.environ.get("PROJECT_HUB_PARENT_WRITE_LOCK") == key
+    try:
+        with push_lock.acquire(directory / "project-hub-write.lock", wait=not inherited, timeout=None, create_parent=False) as fd, \
+                git_environment({"PROJECT_HUB_PARENT_WRITE_LOCK": key}):
+            previous = getattr(_git_extra, "write_lock_fd", None)
+            _git_extra.write_lock_fd = fd
+            try:
+                if checkout is not None:
+                    current = _checkout_identity(path)
+                    if current != checkout:
+                        hint = "请核对当前工作树的分支、文件和提交范围后重试。"
+                        raise HubError("等待提交期间源工作树已切换，本次没有提交。" + hint,
+                                       code="commit_checkout_changed", expectedCheckout=checkout,
+                                       actualCheckout=current, committed=False, hint=hint)
+                if admit:
+                    _verify_network_git_root(path, expected_root or _path_key(path))
+                if subproject:
+                    # A nested .git can appear after validation. Keep Git's pathspecs
+                    # relative to the package but bind every write to the registered checkout.
+                    git_dir = git(expected_root, "rev-parse", "--absolute-git-dir").rstrip("\r\n")
+                    with git_environment({"GIT_DIR": git_dir, "GIT_WORK_TREE": expected_root}):
+                        yield
+                else:
+                    yield
+            finally:
+                _git_extra.write_lock_fd = previous
+    except push_lock.PushBusy:
+        # A hook cannot wait for the Git process which is waiting for the hook to return.
+        raise HubError("当前 Git 钩子正在同一仓库的写入操作中，请在外层操作结束后再提交。",
+                       code="repository_write_reentrant") from None
 
 
 @contextmanager
@@ -1324,11 +1471,11 @@ def _build_preflight_summary(project: dict, path: str, branch: str, sha: str,
         summary["comparisons"] = comparisons
     st = _run_git(path, "--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall")
     if st.returncode == 0:
-        dirty = parse_status(st.stdout.decode("utf-8", "replace"))
+        dirty, count = _status_page(st.stdout, limit=15)
         summary.update(
-            hasUncommittedChanges=bool(dirty),
-            uncommittedCount=len(dirty),
-            uncommittedFiles=[d["path"] for d in dirty[:15]],
+            hasUncommittedChanges=bool(count),
+            uncommittedCount=count,
+            uncommittedFiles=[d["path"] for d in dirty],
         )
     else:
         summary["worktreeError"] = "未能读取未提交改动。"
@@ -1511,22 +1658,29 @@ def sync_branch(project: dict, branch: str | None = None, remote: str | None = N
                     new_sha = git(path, "commit-tree", tree_oid, "-p", local_sha, "-p", remote_sha, "-m", msg).strip()
                     mode = "merged"
                     replayed = 1
-            wt = _checked_out_branches(path).get(branch)
-            if not wt:
-                git(path, "update-ref", f"refs/heads/{branch}", new_sha, local_sha)
-            else:
-                synced_raw = git(wt, "diff", "--name-only", "--no-renames", "-z", local_sha, new_sha, "--")
-                synced_files = {f for f in synced_raw.split("\0") if f}
-                dirty_items = parse_status(git(wt, "status", "--porcelain=v1", "-z", "-uall"))
-                dirty_paths = {it["path"] for it in dirty_items} | {it["orig"] for it in dirty_items if it.get("orig")}
-                overlap = sorted(synced_files & dirty_paths)
-                if overlap:
-                    raise HubError(
-                        f"当前工作区在分支 {branch} 上有未提交改动涉及同步文件（{', '.join(overlap[:8])}），"
-                        "为保护工作区已中止更新。请先提交改动或改用独立 agent/... 分支。",
-                        code="worktree_dirty_overlap", **base_res, overlappingFiles=overlap, computedSha=new_sha,
-                    )
-                _apply_sync_worktree(wt, branch, local_sha, new_sha)
+            # Computing the new tree and contacting mirrors need no checkout lock.
+            # Recheck the starting ref once concurrent local writers have finished.
+            with _repository_write_lock(path):
+                current = git(path, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False).strip()
+                if current != local_sha:
+                    raise HubError("同步期间本地分支发生变化，请核对新提交后重试。",
+                                   code="sync_ref_changed", expectedSha=local_sha, actualSha=current or None, **base_res)
+                wt = _checked_out_branches(path).get(branch)
+                if not wt:
+                    git(path, "update-ref", f"refs/heads/{branch}", new_sha, local_sha)
+                else:
+                    synced_raw = git(wt, "diff", "--name-only", "--no-renames", "-z", local_sha, new_sha, "--")
+                    synced_files = {f for f in synced_raw.split("\0") if f}
+                    dirty_items = parse_status(git(wt, "status", "--porcelain=v1", "-z", "-uall"))
+                    dirty_paths = {it["path"] for it in dirty_items} | {it["orig"] for it in dirty_items if it.get("orig")}
+                    overlap = sorted(synced_files & dirty_paths)
+                    if overlap:
+                        raise HubError(
+                            f"当前工作区在分支 {branch} 上有未提交改动涉及同步文件（{', '.join(overlap[:8])}），"
+                            "为保护工作区已中止更新。请先提交改动或改用独立 agent/... 分支。",
+                            code="worktree_dirty_overlap", **base_res, overlappingFiles=overlap, computedSha=new_sha,
+                        )
+                    _apply_sync_worktree(wt, branch, local_sha, new_sha)
         except subprocess.TimeoutExpired:
             raise HubError("获取远端提交超时，请检查连接后重试。", code="sync_fetch_failed", **base_res) from None
         finally:
@@ -1553,7 +1707,10 @@ def _ensure_upstream(path: str, branch: str, remote: str, target: str) -> bool:
     return ok
 
 
-def git_info(path: str) -> dict:
+def git_info(path: str, *, change_offset=0, change_limit=None) -> dict:
+    if (type(change_offset) is not int or change_offset < 0 or
+            (change_limit is not None and (type(change_limit) is not int or change_limit < 0))):
+        raise HubError("变更起始位置和条数都必须为非负整数。", code="invalid_status_page")
     # Background refresh should not lock the index while the user is staging files.
     state = _run_git(path, "--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall",
                      "--branch", "--ahead-behind")
@@ -1565,47 +1722,68 @@ def git_info(path: str) -> dict:
             return {"git": False}
         if bare == "false":
             raise HubError("无法读取工作区状态：" + state.stderr.decode("utf-8", "replace").strip())
-    branch = head = upstream_remote = upstream_branch = ""
+    branch = head = head_sha = upstream_remote = upstream_branch = ""
     branches = []
     for line in git(path, "for-each-ref", "--sort=-committerdate",
                     "--format=%(HEAD)\x1f%(refname:lstrip=2)\x1f%(refname:short)\x1f%(objectname:short)"
-                    "\x1f%(committerdate:relative)\x1f%(upstream:remotename)\x1f%(upstream:remoteref)\x1f%(subject)",
+                    "\x1f%(objectname)\x1f%(committerdate:relative)\x1f%(upstream:remotename)\x1f%(upstream:remoteref)\x1f%(subject)",
                     "refs/heads", check=False).rstrip("\n").split("\n"):
         if not line:
             continue
-        active, full_name, name, sha, when, remote_name, remote_ref, subj = line.split("\x1f", 7)
-        branches.append({"name": name, "sha": sha, "when": when, "subject": subj})
+        active, full_name, name, sha, full_sha, when, remote_name, remote_ref, subj = line.split("\x1f", 8)
+        branches.append({"name": name, "ref": "refs/heads/" + full_name, "sha": sha, "fullSha": full_sha,
+                         "when": when, "subject": subj})
         if active == "*":
-            branch, head = full_name, sha
+            branch, head, head_sha = full_name, sha, full_sha
             if remote_ref.startswith("refs/heads/"):
                 upstream_remote, upstream_branch = remote_name, remote_ref[len("refs/heads/"):]
     if not branch:  # Detached HEAD and unborn branches have no current refs/heads entry.
         branch = git(path, "branch", "--show-current", check=False).strip()
-        head = git(path, "rev-parse", "--short", "HEAD", check=False).strip()
-    header, _, changes = state.stdout.decode("utf-8", "replace").partition("\0")
+        head_sha = git(path, "rev-parse", "--verify", "--quiet", "HEAD", check=False).strip()
+        head = git(path, "rev-parse", "--short", head_sha).strip() if head_sha else ""
+    end = state.stdout.find(b"\0")
+    header = state.stdout[:end].decode("utf-8", "replace") if end >= 0 else ""
+    changes, total = _status_page(state.stdout, offset=change_offset, limit=change_limit, start=end + 1)
     counts = dict(re.findall(r"(ahead|behind) (\d+)", header))
     remote = git(path, "remote", "get-url", "origin", check=False).strip()
-    return {"git": True, "branch": branch or "(detached)", "head": head, "branches": branches,
+    return {"git": True, "branch": branch or "(detached)", "head": head, "headSha": head_sha or None, "branches": branches,
             "upstreamRemote": upstream_remote, "upstreamBranch": upstream_branch,
-            "changes": parse_status(changes), "remote": remote,
+            "changes": changes, "changeCount": total, "changeOffset": change_offset,
+            "nextChangeOffset": change_offset + len(changes) if changes and change_offset + len(changes) < total else None,
+            "remote": remote,
             "ahead": int(counts.get("ahead", 0)), "behind": int(counts.get("behind", 0))}
 
 
 def parse_status(raw: str) -> list[dict]:
-    items, parts, i = [], raw.split("\0"), 0
-    while i < len(parts):
-        entry = parts[i]
-        i += 1
-        if len(entry) < 4:
+    return _status_page(raw.encode("utf-8"))[0]
+
+
+def _status_page(raw: bytes, *, offset=0, limit=None, start=0) -> tuple[list[dict], int]:
+    items, total = [], 0
+    while start < len(raw):
+        end = raw.find(b"\0", start)
+        if end < 0:
+            end = len(raw)
+        if end - start < 4:
+            start = end + 1
             continue
-        x, y, file = entry[0], entry[1], entry[3:]
+        x, y = chr(raw[start]), chr(raw[start + 1])
+        requested = total >= offset and (limit is None or len(items) < limit)
+        if requested:
+            file = raw[start + 3:end].decode("utf-8", "replace")
+        start = end + 1
         orig = None
-        if x in "RC":
-            orig = parts[i] if i < len(parts) else None
-            i += 1
-        items.append({"path": file, "index": x, "worktree": y, "orig": orig,
-                      "label": _status_label(x, y)})
-    return items
+        if x in "RC" or y in "RC":
+            end = raw.find(b"\0", start)
+            if end < 0:
+                end = len(raw)
+            if requested:
+                orig = raw[start:end].decode("utf-8", "replace")
+            start = end + 1
+        if requested:
+            items.append({"path": file, "index": x, "worktree": y, "orig": orig, "label": _status_label(x, y)})
+        total += 1
+    return items, total
 
 
 def _status_label(x: str, y: str) -> str:
@@ -1615,46 +1793,70 @@ def _status_label(x: str, y: str) -> str:
     return {"M": "修改", "A": "新增", "D": "删除", "R": "重命名", "C": "复制", "U": "冲突"}.get(c, c)
 
 
-def git_log(path: str, ref: str = "HEAD", n: int = 60, file: str | None = None) -> list[dict]:
-    args = ["log", f"-n{n}", "--format=%H\x1f%h\x1f%an\x1f%ar\x1f%s\x1f%D", ref, "--"]
+def git_log(path: str, ref: str = "HEAD", n: int = 60, file: str | None = None, *, offset=0) -> list[dict]:
+    args = ["log", "--no-show-signature", "--no-patch", "-z", f"--max-count={n}", f"--skip={offset}",
+            "--format=%H%x00%h%x00%an%x00%ar%x00%s%x00%D", "--end-of-options", ref, "--"]
     if file:
         args.append(file)
     out = git(path, *args, check=False)
-    log = []
-    for line in out.splitlines():
-        f = line.split("\x1f")
-        if len(f) >= 6:
-            log.append({"sha": f[0], "short": f[1], "author": f[2], "when": f[3],
-                        "subject": f[4], "refs": f[5]})
-    return log
+    fields = out.split("\0")
+    commits = []
+    for i in range(0, len(fields) - 5, 6):
+        sha, short, author, when, subject, refs = fields[i:i + 6]
+        commits.append({"sha": sha, "short": short, "author": author, "when": when, "subject": subject, "refs": refs})
+    return commits
 
 
-def git_show_commit(path: str, sha: str) -> dict:
-    meta = git(path, "show", "-s", "--format=%H%n%an <%ae>%n%ad%n%B", sha)
+def git_log_page(path: str, ref: str, size: int, offset: int, file=None) -> dict:
+    revision = git(path, "rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}", check=False).strip()
+    if not revision and ref != "HEAD":
+        raise HubError("找不到该历史版本，请刷新分支列表。")
+    commits = git_log(path, revision, size + 1, file, offset=offset) if revision else []
+    return {"commits": commits[:size], "revision": revision or None, "offset": offset, "hasMore": len(commits) > size}
+
+
+def git_show_commit(path: str, sha: str, *, file_limit=None) -> dict:
+    from . import git_view
+    meta = git(path, "show", "--no-show-signature", "-s", "--format=%H%n%an <%ae>%n%ad%n%B",
+               "--end-of-options", sha + "^{commit}", "--")
     lines = meta.split("\n")
-    files = []
-    for line in git(path, "show", "--format=", "--numstat", sha).splitlines():
-        a, d, f = (line.split("\t") + ["", "", ""])[:3]
-        files.append({"path": f, "add": a, "del": d})
-    diff = git(path, "show", "--format=", "--no-color", "--stat=0", "-p", sha)
+    sha = lines[0]
     return {"sha": lines[0], "author": lines[1], "date": lines[2],
-            "message": "\n".join(lines[3:]).strip(), "files": files, "diff": diff[:400_000]}
+            "message": "\n".join(lines[3:]).strip(), **git_view.commit_stats(path, sha, file_limit),
+            **git_view.patch(path, ["show", "--no-show-signature", "--format=", "--no-color", "--no-ext-diff",
+                                    "--no-textconv", "-p", sha, "--"])}
+
+
+def git_diff_preview(path: str, file: str | None = None, staged: bool = False) -> dict:
+    from . import git_view
+    args = ["--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "--no-textconv"]
+    head = git(path, "rev-parse", "--verify", "--quiet", "HEAD", check=False).strip()
+    if file:
+        st = git(path, "--literal-pathspecs", "--no-optional-locks", "status", "--porcelain", "--", file, check=False)
+        if st.startswith("??") and not staged:
+            return git_view.patch(path, [*args, "--no-index", "--", os.devnull, file], no_index=True)
+    if staged:
+        args.append("--cached")
+    if head:
+        args.append(head)
+    elif not staged:
+        # Compare tracked and staged files in an unborn repository with an empty tree.
+        args.append(git(path, "hash-object", "-t", "tree", "--stdin", input="").strip())
+    args.append("--")
+    if file:
+        args.append(file)
+    view = git_view.patch(path, args)
+    if file and not staged and not view["diff"] and head:
+        return git_view.patch(path, ["--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--", file])
+    return view
 
 
 def git_diff(path: str, file: str | None = None, staged: bool = False) -> str:
-    args = ["diff", "--no-color"] + (["--cached"] if staged else [])
-    if file:
-        st = git(path, "status", "--porcelain", "--", file, check=False)
-        if st.startswith("??"):
-            return git(path, "diff", "--no-color", "--no-index", "--", os.devnull, file, check=False)
-        args += ["HEAD", "--", file] if not staged else ["--", file]
-        out = git(path, *args, check=False)
-        return out or git(path, "diff", "--no-color", "--", file, check=False)
-    return git(path, *args, "HEAD", check=False)
+    return git_diff_preview(path, file, staged)["diff"]
 
 
 def _checked_out_branches(path: str) -> dict[str, str]:
-    out = git(path, "worktree", "list", "--porcelain", check=False)
+    out = git(path, "worktree", "list", "--porcelain")
     res, wt = {}, None
     for line in out.splitlines():
         if line.startswith("worktree "):
@@ -1664,9 +1866,380 @@ def _checked_out_branches(path: str) -> dict[str, str]:
     return res
 
 
+def _commit_checkout(path, branch):
+    worktrees = _checked_out_branches(path)
+    if branch in worktrees:
+        return worktrees[branch]
+    # A Windows or case-insensitive shared volume can resolve MAIN to the loose
+    # ref for main. Never move that ref behind a peer's checked-out worktree.
+    for name, worktree in worktrees.items():
+        if name.casefold() == branch.casefold() and (WIN or
+                git(path, "config", "--bool", "--get", "core.ignorecase", check=False).strip() == "true"):
+            return worktree
+    return None
+
+
+def _no_commit_changes(branch: str, head: str) -> HubError:
+    return HubError("所选范围没有可提交的改动。", code="no_changes", branch=branch, head=head or None,
+                    committed=False)
+
+
+def _stage_worktree(path, *args, env, input=None):
+    try:
+        return git(path, *args, env=env, input=input)
+    except HubError as exc:
+        if not getattr(_git_extra, "admit_network_write", None):
+            raise
+        detail = str(exc)
+        locked = _git_lock_error(detail, committed=False)
+        if locked:
+            raise locked from exc
+        # Reconnected CIFS handles can return EINVAL from open(2) even when
+        # lstat succeeds. Only classify Git's paired diagnostics for one file.
+        unreadable = re.search(r"""^error: open\("([^\n]*)"\): Invalid argument\r?\n"""
+                               r"""error: unable to index file '\1'\r?$""", detail, re.M)
+        if not unreadable:
+            raise
+        file = unreadable[1]
+        hint = "请恢复网络挂载，确认该文件可以读取后，使用相同的 requestId 和原参数重试。"
+        raise HubError(f"无法读取网络工程文件 {file}，本次尚未创建提交。{hint}",
+                       code="repository_unavailable", committed=False, retryWithSameRequestId=True,
+                       files=[file], detail=detail, hint=hint) from exc
+
+
+def _git_paths(path, args, paths, env):
+    # Feeding literal paths on stdin also handles large selections on Windows.
+    return _stage_worktree(path, *args, "--pathspec-from-file=-", "--pathspec-file-nul", env=env,
+                           input="\0".join(paths) + "\0")
+
+
+def _commit_ref(path, ref):
+    """A missing ref is expected for a new branch. A failed read must stop the writer."""
+    result = _run_git(path, "rev-parse", "--verify", "--quiet", "--end-of-options", ref)
+    value = result.stdout.decode("ascii", "replace").strip()
+    if result.returncode == 0 and re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", value):
+        return value
+    if result.returncode == 1 and not result.stderr.strip():
+        return ""
+    raise HubError(f"无法读取提交引用 {ref}，请恢复仓库访问后重试。",
+                   code="repository_unavailable", committed=False, retryable=True)
+
+
+def _commit_paths(path, files):
+    present, missing = [], []
+    for name in files or []:
+        try:
+            os.lstat(os.path.join(path, name))
+        except OSError as exc:
+            if (isinstance(exc, (FileNotFoundError, NotADirectoryError))
+                    and getattr(exc, "winerror", None) in (None, 2, 3, 267)):
+                missing.append(name)
+            else:
+                raise HubError(f"无法读取所选文件 {name}，请核对网络连接及文件权限。",
+                               code="repository_unavailable", committed=False, retryable=True) from exc
+        else:
+            present.append(name)
+    return present, missing
+
+
+def _unknown_commit(recovery, *, mismatched=False):
+    if mismatched:
+        return HubError("Git 引用日志包含本次请求的标识，但无法唯一匹配预期提交。请核对提交内容、父提交和说明。",
+                        code="commit_outcome_unknown", reason="commit_evidence_mismatch", committed=None,
+                        requiresReview=True,
+                        branch=recovery["branch"], recovery=recovery,
+                        hint="请保留工作区并核对该分支的引用日志及提交钩子，再决定如何处理原改动。")
+    return HubError("未能核实本次提交是否写入。请恢复仓库连接后核对原请求。", code="commit_outcome_unknown",
+                    committed=None, branch=recovery["branch"], recovery=recovery,
+                    hint="连接恢复后请用原请求核实结果。请保留工作树和 Git 引用日志。")
+
+
+def _git_lock_error(detail, *, committed=None, **context):
+    if isinstance(detail, bytes):
+        detail = detail.decode("utf-8", "replace")
+    match = re.search(r"""unable to create ['"]([^\r\n]+?\.lock)['"]: file exists\b""", detail, re.I)
+    if not match:
+        return None
+    path = match[1]
+    hint = "请先确认其他 Git 写入是否已结束。若重连后该路径仍被占用，请让仓库管理员核对锁的归属，再用原编号重试。"
+    return HubError(f"Git 无法创建已存在的锁文件 {path}。{hint}",
+                    code="repository_locked" if committed is False else "commit_outcome_unknown",
+                    reason="git_lock_exists", committed=committed, requiresReview=True, retryWithSameRequestId=True,
+                    gitLockFile=path, detail=detail.strip(), hint=hint, **context)
+
+
+def _reconcile_git_failure(path, recovery, stderr):
+    try:
+        return reconcile_commit(path, recovery)
+    except HubError as exc:
+        locked = _git_lock_error(stderr, branch=recovery["branch"], candidateSha=recovery.get("candidateSha"))
+        if locked and not exc.details.get("requiresReview"):
+            raise locked from exc
+        raise
+
+
+def _observed_commit(path, recovery):
+    candidate = recovery.get("candidateSha")
+    ref = recovery["ref"]
+    marker = "project-hub-" + recovery["token"]
+    # A rollback can leave the successful write visible only in this exact ref's reflog.
+    try:
+        if candidate and not _run_git(path, "merge-base", "--is-ancestor", candidate, ref).returncode:
+            return candidate
+        result = _run_git(path, "log", "-g", "--no-show-signature", "--no-patch", "--format=%H%x00%gs%x00%T%x00%P",
+                          "-z", "--extended-regexp", "--grep-reflog=^" + re.escape(marker) + "(: |$)",
+                          "--end-of-options", ref, "--")
+    except (OSError, subprocess.TimeoutExpired, HubError):
+        raise _unknown_commit(recovery) from None
+    if result.returncode:
+        raise _unknown_commit(recovery)
+    fields = result.stdout.decode("utf-8", "replace").split("\0")
+    expected = marker if candidate else marker + ": " + recovery["subject"]
+    matches = set()
+    for sha, action, tree, parents in zip(fields[0::4], fields[1::4], fields[2::4], fields[3::4]):
+        if action != expected:
+            continue
+        # A hook can make its own commit with our environment and subject. Only the
+        # prepared contents on the original parent prove a checked-out submission.
+        if candidate:
+            if sha == candidate:
+                matches.add(sha)
+        elif tree == recovery.get("expectedTree") and parents.partition(" ")[0] == (recovery["beforeSha"] or ""):
+            matches.add(sha)
+    if len(matches) == 1:
+        return matches.pop()
+    if result.stdout:
+        raise _unknown_commit(recovery, mismatched=True)
+    return None
+
+
+def _recovered_commit(recovery, sha):
+    return {"branch": recovery["branch"], "sha": sha, "created": recovery["created"], "switched": False,
+            "recovered": True}
+
+
+def reconcile_commit(path, recovery, receipt=None):
+    """Check historical proof, or finish the original CAS when given a durable pending receipt."""
+    if receipt and recovery.get("candidateSha"):
+        return publish_prepared_commit(path, recovery, receipt, resuming=True)
+    sha = _observed_commit(path, recovery)
+    if not sha:
+        raise _unknown_commit(recovery)
+    return _recovered_commit(recovery, sha)
+
+
+def _ref_generation(path, ref):
+    """Detect advance-and-rollback even when the current object ID again equals the baseline."""
+    name = git(path, "rev-parse", "--git-path", "logs/" + ref).strip()
+    try:
+        with open(os.path.join(path, name), "rb") as log:
+            length = log.seek(0, os.SEEK_END)
+            log.seek(max(0, length - 4096))
+            return ["reflog", length, hashlib.sha256(log.read()).hexdigest()]
+    except FileNotFoundError:
+        # A repository with reflogs disabled can still have a stable loose ref generation.
+        name = git(path, "rev-parse", "--git-path", ref).strip()
+        try:
+            stat = os.stat(os.path.join(path, name))
+        except FileNotFoundError:
+            return None
+        return ["loose", stat.st_mtime_ns, stat.st_size]
+
+
+def _prepared_conflict(recovery, reason, tip=None):
+    messages = {"receipt_changed": "共享请求回执发生变化", "target_changed": "目标分支已移动",
+                "target_history_changed": "无法确认目标分支仍处于准备提交时的历史",
+                "branch_checked_out": "目标分支已被工作树检出", "target_symbolic": "目标现在是符号引用",
+                "target_unreadable": "无法核对目标分支", "candidate_missing": "无法核实原候选提交",
+                "invalid_recovery": "原请求的恢复信息无效"}
+    review = reason in ("target_changed", "target_history_changed", "branch_checked_out", "target_symbolic", "invalid_recovery")
+    hint = ("请暂停自动重试，对照原候选提交和目标分支，核对改动是否已纳入当前历史。" if review else
+            "请核对原候选提交、目标分支和其他工作树。")
+    return HubError(f"{messages[reason]}，本次已停止。请核对原请求与分支 {recovery['branch']}。",
+                    code="commit_outcome_unknown", reason=reason, committed=None, branch=recovery["branch"],
+                    actualHead=tip or None, expectedHead=recovery["beforeSha"], candidateSha=recovery["candidateSha"],
+                    requiresReview=review, recovery=recovery, hint=hint)
+
+
+def publish_prepared_commit(path, recovery, receipt, *, resuming=False):
+    """CAS the exact prepared object and the durable request receipt in a single Git transaction."""
+    sha, ref = recovery["candidateSha"], recovery["ref"]
+    branch, before = recovery["branch"], recovery["beforeSha"] or ""
+    oids = [sha, receipt["pendingOid"], receipt["doneOid"]] + ([before] if before else [])
+    if (ref != "refs/heads/" + branch or not branch or
+            not re.fullmatch(r"refs/project-hub/commit-requests/[0-9a-f]{2}/[0-9a-f]{62}", receipt["receiptRef"]) or
+            any(not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid) for oid in oids)):
+        raise _prepared_conflict(recovery, "invalid_recovery")
+    try:
+        if _run_git(path, "check-ref-format", ref).returncode:
+            raise _prepared_conflict(recovery, "invalid_recovery")
+        journal = _commit_ref(path, receipt["receiptRef"])
+        if journal == receipt["doneOid"]:
+            return reconcile_commit(path, recovery)
+        if journal != receipt["pendingOid"]:
+            raise _prepared_conflict(recovery, "receipt_changed")
+        actual = _commit_ref(path, ref)
+        if actual and (resuming or actual != before):
+            # A previous attempt may have written the branch while its caller lost the reply.
+            found = _observed_commit(path, recovery)
+            if found:
+                return _recovered_commit(recovery, found)
+        if actual != before:
+            raise _prepared_conflict(recovery, "target_changed", actual)
+        if resuming and actual:
+            generation = recovery.get("refGeneration")
+            if generation is None or _ref_generation(path, ref) != generation:
+                raise _prepared_conflict(recovery, "target_history_changed", actual)
+        if _commit_checkout(path, branch):
+            raise _prepared_conflict(recovery, "branch_checked_out", actual)
+        symbolic = _run_git(path, "symbolic-ref", "--quiet", ref)
+        if symbolic.returncode == 0:
+            raise _prepared_conflict(recovery, "target_symbolic", actual)
+        if actual and symbolic.returncode != 1:
+            raise _prepared_conflict(recovery, "target_unreadable", actual)
+        if git(path, "cat-file", "-t", sha).strip() != "commit":
+            raise _prepared_conflict(recovery, "candidate_missing", actual)
+        update = (f"start\noption no-deref\nupdate {ref} {sha} {before or '0' * len(sha)}\n"
+                  f"option no-deref\nupdate {receipt['receiptRef']} {receipt['doneOid']} {receipt['pendingOid']}\n"
+                  "prepare\ncommit\n")
+        _begin_repository_mutation()
+        result = _run_git(path, "update-ref", "--stdin", "--create-reflog", "-m", "project-hub-" + recovery["token"],
+                          input=update)
+        if result.returncode:
+            return _reconcile_git_failure(path, recovery, result.stderr)
+    except (OSError, subprocess.TimeoutExpired, HubError) as exc:
+        if isinstance(exc, HubError) and exc.details.get("code") == "commit_outcome_unknown":
+            raise
+        # A disconnect can interrupt the reply after either ref has been made durable.
+        return reconcile_commit(path, recovery)
+    result = {"branch": branch, "sha": sha, "created": recovery["created"], "switched": False}
+    if resuming:
+        result["recovered"] = True
+    return result
+
+
+def _working_tree_snapshot(path, parent, files, env):
+    """Overlay precisely the selected working-tree paths onto a tree without touching the real index."""
+    if getattr(_git_extra, "admit_network_write", None) or is_network_worktree(path):
+        # A large private index written over CIFS can remain stuck in kernel writeback
+        # after reconnection while holding the repository-wide lock.
+        from .network_commit import local_worker_directory
+        scratch = local_worker_directory()
+    else:
+        scratch = git(path, "rev-parse", "--absolute-git-dir").strip()
+    prefix = getattr(_git_extra, "private_index_prefix", None) or "hub-index-"
+    with tempfile.TemporaryDirectory(dir=scratch, prefix=prefix) as directory:
+        index_env = {**env, "GIT_INDEX_FILE": os.path.join(directory, "index")}
+        # Split-index writes sharedindex.* into the repository even with GIT_INDEX_FILE set.
+        options = ["-c", "core.splitIndex=false"]
+        git(path, *options, "read-tree", parent or "--empty", env=index_env)
+        if files is None:
+            _stage_worktree(path, *options, "add", "-A", env=index_env)
+        else:
+            present, missing = _commit_paths(path, files)
+            if present:
+                _git_paths(path, [*options, "add", "-A"], present, index_env)
+            if missing:
+                _git_paths(path, [*options, "rm", "-rf", "--cached", "--ignore-unmatch"], missing, index_env)
+                reappeared, _ = _commit_paths(path, missing)
+                if reappeared:
+                    raise HubError("准备提交期间，原来缺失的文件重新出现，请核对工作区后重试。",
+                                   code="commit_source_changed", files=reappeared, committed=False)
+        return git(path, *options, "write-tree", env=index_env).strip()
+
+
+def _check_commit_baseline(path, branch, expected, actual, files, env, check_no_changes):
+    from . import commit_guard
+    try:
+        commit_guard.check(path, branch, expected, actual, files)
+    except HubError as exc:
+        if check_no_changes and files and actual and exc.details.get("reason") == "overlapping_files":
+            tree = _working_tree_snapshot(path, actual, files, env)
+            if tree == git(path, "rev-parse", f"{actual}^{{tree}}").strip():
+                raise _no_commit_changes(branch, actual) from None
+        raise
+
+
+def _publish_commit_tree(path, branch, tree, parent, existing, message, env, allow_empty, files, expected_head,
+                         if_changed, before_publish=None):
+    """Publish a captured snapshot with CAS. Replay only the original delta on a concurrent fast-forward."""
+    from . import commit_guard
+    ref = f"refs/heads/{branch}"
+    tip = parent
+    expected_ref = existing
+    original_sha = None
+    for _ in range(8):
+        if not allow_empty:
+            baseline = (git(path, "rev-parse", f"{tip}^{{tree}}") if tip else
+                        git(path, "hash-object", "-t", "tree", "--stdin", input=""))
+            if tree == baseline.strip():
+                raise _no_commit_changes(branch, expected_ref)
+        parents = ["-p", tip] if tip else []
+        sha = git(path, "commit-tree", tree, *parents, "-m", message, env=env).strip()
+        if original_sha is None:
+            original_sha = sha
+        recovery = {"branch": branch, "ref": ref, "beforeSha": expected_ref or None, "candidateSha": sha,
+                    "created": not expected_ref, "token": uuid.uuid4().hex}
+        if before_publish:
+            if expected_ref:
+                recovery["refGeneration"] = _ref_generation(path, ref)
+            receipt = before_publish(recovery)
+            if receipt:
+                return publish_prepared_commit(path, recovery, receipt)
+        try:
+            _begin_repository_mutation()
+            published = _run_git(path, "update-ref", ref, sha, expected_ref or "0" * len(sha),
+                                 "--create-reflog", "-m", "project-hub-" + recovery["token"])
+        except (OSError, subprocess.TimeoutExpired, HubError):
+            return reconcile_commit(path, recovery)
+        if published.returncode == 0:
+            return {"branch": branch, "sha": sha, "created": not expected_ref, "switched": False}
+        detail = published.stderr.decode("utf-8", "replace").strip()
+        locked = _git_lock_error(detail, committed=False, branch=branch)
+        if locked:
+            raise locked
+        # Only an explicit lock/CAS refusal proves this write did not happen.
+        # An I/O error (even if the ref currently looks unchanged) is ambiguous.
+        if "cannot lock ref" not in detail and "reference already exists" not in detail:
+            return reconcile_commit(path, recovery)
+        actual = _commit_ref(path, ref)
+        if actual == expected_ref:
+            raise HubError(f"无法更新分支 {branch}。{detail}", code="commit_ref_update_failed",
+                           branch=branch, head=actual or None, committed=False)
+        if expected_head is not None:
+            try:
+                commit_guard.check(path, branch, expected_head, actual, files)
+            except HubError as exc:
+                if (if_changed and files and exc.details.get("reason") == "overlapping_files"
+                        and not commit_guard.changed_files(path, actual, original_sha, files, branch=branch)):
+                    raise _no_commit_changes(branch, actual) from None
+                raise
+        if not (actual and tip) or not commit_guard.is_ancestor(path, branch, tip, actual):
+            raise HubError(f"提交期间分支 {branch} 的历史发生变化，请核对最新提交后重试。",
+                           code="commit_ref_changed", branch=branch, expectedHead=tip or None,
+                           actualHead=actual or None, committed=False)
+        checkout = _commit_checkout(path, branch)
+        if checkout:
+            raise HubError(f"分支 {branch} 已在另一个工作树中检出，请到那里提交。",
+                           code="commit_branch_checked_out", branch=branch, worktree=checkout, committed=False)
+        merged = commit_guard.run_check(path, branch, parent, actual, "merge-tree", "--write-tree", "--name-only",
+                                        "--no-messages", "-z", f"--merge-base={parent}", actual, original_sha,
+                                        allow_one=True)
+        parts = merged.stdout.decode("utf-8", "replace").split("\0")
+        if merged.returncode == 1:
+            conflicts = [item for item in parts[1:] if item]
+            raise HubError(f"并发提交在 {branch} 上有冲突，请核对这些文件：{'、'.join(conflicts[:8])}。",
+                           code="commit_conflict", branch=branch, expectedHead=parent, actualHead=actual,
+                           conflictingFiles=conflicts, committed=False)
+        tree, expected_ref, tip = parts[0], actual, actual
+    raise HubError(f"分支 {branch} 在提交时被持续更新，请核对分支后重试。", code="commit_ref_changed",
+                   branch=branch, actualHead=tip, committed=False, retryable=True)
+
+
 def commit_to_branch(path: str, branch: str, message: str, files: list[str] | None = None,
                      base: str | None = None, author: str | None = None,
-                     allow_empty: bool = False) -> dict:
+                     allow_empty: bool = False, expected_head: str | None = None, if_changed: bool = False,
+                     before_publish=None) -> dict:
     """Commit working-tree content to ``branch``.
 
     * If ``branch`` is the checked-out branch, this is a normal ``git add`` + ``git commit``.
@@ -1682,7 +2255,7 @@ def commit_to_branch(path: str, branch: str, message: str, files: list[str] | No
         raise HubError("该项目还不是 git 仓库，先初始化")
     if branch and git(path, "check-ref-format", "--branch", branch, check=False).strip() == "":
         raise HubError(f"分支名不合法：{branch}")
-    current = git(path, "branch", "--show-current", check=False).strip()
+    current = git(path, "branch", "--show-current").strip()
     branch = branch or current
     if files is not None and (not isinstance(files, list) or not files or
                               not all(isinstance(f, str) and f for f in files)):
@@ -1693,76 +2266,112 @@ def commit_to_branch(path: str, branch: str, message: str, files: list[str] | No
         if not m:
             raise HubError("author 格式应为 'Name <email>'")
         env.update(GIT_AUTHOR_NAME=m[1], GIT_AUTHOR_EMAIL=m[2])
-    present, missing = [], []
-    for f in files or []:
-        (present if os.path.lexists(os.path.join(path, f)) else missing).append(f)
-
-    def git_paths(args: list[str], paths: list[str], git_env: dict) -> str:
-        # Feeding literal paths on stdin also handles large selections on Windows.
-        return git(path, *args, "--pathspec-from-file=-", "--pathspec-file-nul",
-                   env=git_env, input="\0".join(paths) + "\0")
-
     if branch == current:
+        before = _commit_ref(path, "HEAD")
+        if expected_head is not None:
+            _check_commit_baseline(path, branch, expected_head, before, files, env, if_changed)
+        present, missing = _commit_paths(path, files)
+        _begin_repository_mutation()  # The checked-out branch owns the real index.
         if files is None:
-            git(path, "add", "-A", env=env)
+            _stage_worktree(path, "add", "-A", env=env)
         elif present:
-            git_paths(["add", "-A"], present, env)
+            # A path-limited git commit reads the working tree itself. Introduce new paths
+            # without replacing another Agent's staged blob when this attempt has no changes.
+            _git_paths(path, ["add", "--intent-to-add", "--ignore-removal"], present, env)
         # Git's commit summary names the object it just wrote, even when a post-commit
         # hook or another process has advanced HEAD before the command returns.
-        args = ["-c", "core.abbrev=no", "-c", "color.ui=false", "commit", "--no-quiet", "-m", message]
+        args = ["-c", "core.abbrev=no", "-c", "color.ui=false", "-c", "core.logAllRefUpdates=always",
+                "commit", "--no-quiet", "-m", message]
         if allow_empty:
             args.append("--allow-empty")
-        output = git_paths(args, files, env) if files else git(path, *args, env=env)
+        # Git uses the first message line and folds ASCII whitespace in reflog actions.
+        subject = re.sub(r"[ \t\r\v\f]+", " ", message.lstrip("\r\n").split("\n", 1)[0]).strip()
+        recovery = {"branch": branch, "ref": "refs/heads/" + branch if branch else "HEAD",
+                    "beforeSha": before or None, "subject": subject, "created": False, "token": uuid.uuid4().hex}
+        recovery["expectedTree"] = (git(path, "write-tree", env=env).strip() if files is None else
+                                    _working_tree_snapshot(path, before, files, env))
+        if before_publish:
+            before_publish(recovery)
+        env["GIT_REFLOG_ACTION"] = "project-hub-" + recovery["token"]
+
+        def submit(paths):
+            if paths is None:
+                return _run_git(path, *args, env=env)
+            return _run_git(path, *args, "--pathspec-from-file=-", "--pathspec-file-nul",
+                            env=env, input="\0".join(paths) + "\0")
+
+        try:
+            result = submit(files)
+        except (OSError, subprocess.TimeoutExpired, HubError):
+            return reconcile_commit(path, recovery)
+        if files and missing and not allow_empty and result.returncode and result.stderr.startswith(b"error: pathspec "):
+            # Git rejects an already-committed deletion during pathspec validation, before running hooks.
+            # Drop only previously tracked, now absent paths. Preserve genuine typos as Git errors.
+            head = git(path, "rev-parse", "--verify", "--quiet", "HEAD", check=False).strip()
+            deleted = {name for name in missing if head and
+                       not git(path, "ls-files", f"--with-tree={head}", "-z", "--", name, env=env) and
+                       git(path, "rev-list", "-1", head, "--", name, env=env).strip()}
+            if deleted:
+                remaining = [name for name in files if name not in deleted]
+                if not remaining:
+                    raise _no_commit_changes(branch, head)
+                try:
+                    result = submit(remaining)
+                except (OSError, subprocess.TimeoutExpired, HubError):
+                    return reconcile_commit(path, recovery)
+        output = result.stdout.decode("utf-8", "replace")
+        if result.returncode:
+            detail = result.stderr.decode("utf-8", "replace").strip()
+            if result.returncode != 1 and any(x in detail for x in
+                    ("Author identity unknown", "unable to auto-detect email address", "Committer identity unknown",
+                     "cannot do a partial commit", "cannot lock ref")):
+                raise HubError(detail, committed=False)
+            if result.returncode != 1:
+                return _reconcile_git_failure(path, recovery, result.stderr)
+            try:
+                observed = _commit_ref(path, recovery["ref"])
+            except (OSError, subprocess.TimeoutExpired, HubError):
+                return reconcile_commit(path, recovery)
+            if observed != before:
+                return reconcile_commit(path, recovery)
+            if before:
+                # Another process can move the branch back to its old value before probing.
+                # A readable marker still proves publication; never repeat that write.
+                confirmed = _observed_commit(path, recovery)
+                if confirmed:
+                    return _recovered_commit(recovery, confirmed)
+            if not detail and any(line.startswith(("nothing to commit", "no changes added to commit",
+                                                   "nothing added to commit")) for line in output.splitlines()):
+                raise _no_commit_changes(branch, observed)
+            raise HubError(detail or output.strip() or "git commit 失败", committed=False)
         summary = re.search(r"^\[[^\n]+? ([0-9a-f]{40}|[0-9a-f]{64})\](?: |$)", output, re.M)
         if not summary:
-            raise HubError("Git 已完成提交，但无法读取其完整 SHA。请核对提交记录后再预演推送。",
-                           code="commit_receipt_unavailable", committed=True, branch=branch)
+            return reconcile_commit(path, recovery)
         return {"branch": branch, "sha": summary[1], "created": False, "switched": False}
 
-    other = _checked_out_branches(path)
-    if branch in other:
-        raise HubError(f"分支 {branch} 正在另一个工作树中检出（{other[branch]}），请到那里提交")
-    exists = git(path, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}",
-                 check=False).strip()
-    parent = exists or git(path, "rev-parse", "--verify", "--quiet", f"{base or 'HEAD'}^{{commit}}",
-                           check=False).strip()
+    checkout = _commit_checkout(path, branch)
+    if checkout:
+        raise HubError(f"分支 {branch} 正在工作树 {checkout} 中检出，请使用其实际分支名在该工作树提交。",
+                       code="commit_branch_checked_out", branch=branch, worktree=checkout, committed=False)
+    exists = _commit_ref(path, f"refs/heads/{branch}")
+    parent = exists or _commit_ref(path, f"{base}^{{commit}}" if base else "HEAD")
     if base and not exists and not parent:
         raise HubError(f"基准不存在：{base}")
-    gitdir = git(path, "rev-parse", "--absolute-git-dir").strip()
-    fd, index = tempfile.mkstemp(prefix="hub-index-", dir=gitdir)
-    os.close(fd)
-    os.unlink(index)
-    ienv = {**env, "GIT_INDEX_FILE": index}
-    try:
-        if parent:
-            git(path, "read-tree", parent, env=ienv)
-        else:
-            git(path, "read-tree", "--empty", env=ienv)
-        if files is None:
-            git(path, "add", "-A", env=ienv)
-        else:
-            if present:
-                git_paths(["add", "-A"], present, ienv)
-            if missing:
-                git_paths(["rm", "-rf", "--cached", "--ignore-unmatch"], missing, ienv)
-        tree = git(path, "write-tree", env=ienv).strip()
-    finally:
-        if os.path.exists(index):
-            os.unlink(index)
-    if parent and not allow_empty and tree == git(path, "rev-parse", f"{parent}^{{tree}}").strip():
-        raise HubError(f"与分支 {branch} 相比没有改动")
-    ct = ["commit-tree", tree, "-m", message] + (["-p", parent] if parent else [])
-    sha = git(path, *ct, env=env).strip()
-    git(path, "update-ref", f"refs/heads/{branch}", sha, exists or "0" * 40)
-    return {"branch": branch, "sha": sha, "created": not exists, "switched": False}
+    if expected_head is not None:
+        _check_commit_baseline(path, branch, expected_head, parent, files, env, if_changed and bool(exists))
+    tree = _working_tree_snapshot(path, parent, files, env)
+    return _publish_commit_tree(path, branch, tree, parent, exists, message, env, allow_empty, files,
+                                expected_head, if_changed, before_publish)
 
 
 def checkout(path: str, branch: str, create: bool = False) -> None:
-    git(path, "switch", *(["-c"] if create else []), branch)
+    with _repository_write_lock(path):
+        git(path, "switch", *(["-c"] if create else []), branch)
 
 
 def create_branch(path: str, name: str, base: str = "HEAD") -> None:
-    git(path, "branch", name, base)
+    with _repository_write_lock(path):
+        git(path, "branch", name, base)
 
 
 # ------------------------------------------------------------------- files
@@ -1776,42 +2385,73 @@ def safe_join(root: str, rel: str) -> str:
 
 
 def list_files(path: str, ref: str | None = None) -> list[str]:
-    """Files of the working tree (tracked + untracked, not ignored) or of ``ref``."""
-    if ref:
-        out = git(path, "ls-tree", "-r", "--name-only", "-z", ref)
-        return [f for f in out.split("\0") if f][:MAX_FILES]
-    if is_git(path):
-        out = git(path, "ls-files", "-co", "--exclude-standard", "-z", check=False)
-        files = [f for f in out.split("\0") if f and os.path.exists(os.path.join(path, f))]
-        return sorted(set(files))[:MAX_FILES]
-    files: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(path):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
-        rel = os.path.relpath(dirpath, path)
-        for f in filenames:
-            files.append(f if rel == "." else f"{rel}/{f}".replace("\\", "/"))
-            if len(files) >= MAX_FILES:
-                return sorted(files)
-    return sorted(files)
+    """Compatibility response for callers of the original bounded list endpoint."""
+    from heapq import nsmallest
+    with closing(iter_files(path, ref)) as files:
+        return nsmallest(MAX_FILES, files)
+
+
+def iter_files(path: str, ref: str | None = None, *, query: str = ""):
+    """Iterate the full file scope. Git names are NUL-delimited, including newlines in names."""
+    needle = query.casefold()
+    try:
+        versioned = bool(ref) or is_git(path)
+    except FileNotFoundError:
+        if os.path.exists(os.path.join(path, ".git")):
+            raise HubError("找不到 Git，无法读取仓库文件列表") from None
+        versioned = False
+    if versioned:
+        from . import git_view
+        args = (["ls-tree", "-r", "--name-only", "-z", "--end-of-options", ref] if ref else
+                ["ls-files", "-co", "--exclude-standard", "--deduplicate", "-z"])
+        with git_view._output(path, args) as (proc, errors):
+            for raw in git_view._fields(proc.stdout):
+                name = raw.decode("utf-8", "replace")
+                if needle in name.casefold() and (ref or os.path.exists(os.path.join(path, name))):
+                    yield name
+            git_view._check(proc, errors)
+        return
+    junction = getattr(os.path, "isjunction", os.path.islink)
+    for directory, dirs, names in os.walk(path):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")
+                         and not (WIN and junction(os.path.join(directory, d))))
+        for name in sorted(names):
+            rel = os.path.relpath(os.path.join(directory, name), path).replace(os.sep, "/")
+            if needle in rel.casefold():
+                yield rel
+
+
+def file_page(path: str, ref: str | None = None, query: str = "", offset: int = 0, limit: int = 300) -> dict:
+    from itertools import islice
+    if offset < 0 or not 1 <= limit <= 500:
+        raise HubError("文件分页参数无效")
+    # Keep later pages and file opens on the revision whose names the reader saw.
+    revision = git(path, "rev-parse", "--verify", "--end-of-options", ref + "^{}").strip() if ref else None
+    with closing(iter_files(path, revision, query=query)) as files:
+        rows = list(islice(files, offset, offset + limit + 1))
+    return {"files": rows[:limit], "offset": offset, "revision": revision,
+            "nextOffset": offset + limit if len(rows) > limit else None}
 
 
 def read_file(path: str, rel: str, ref: str | None = None) -> dict:
     if ref:
-        size = int(git(path, "cat-file", "-s", f"{ref}:{rel}"))
+        oid = git(path, "rev-parse", "--verify", "--end-of-options", f"{ref}:{rel}").strip()
+        size = int(git(path, "cat-file", "-s", oid))
         if size > MAX_READ:
             return {"path": rel, "binary": False, "tooLarge": True, "size": size, "content": ""}
-        r = subprocess.run(["git", "-C", path, "show", f"{ref}:{rel}"], capture_output=True,
-                           creationflags=NO_WINDOW)
+        r = _run_git(path, "cat-file", "blob", oid)
         if r.returncode:
             raise HubError(r.stderr.decode("utf-8", "replace").strip())
         data = r.stdout
     else:
         full = safe_join(path, rel)
-        size = os.path.getsize(full)
-        if size > MAX_READ:
-            return {"path": rel, "binary": False, "tooLarge": True, "size": size, "content": ""}
         with open(full, "rb") as fh:
-            data = fh.read()
+            size = os.fstat(fh.fileno()).st_size
+            if size <= MAX_READ:
+                data = fh.read(MAX_READ + 1)
+                size = max(len(data), os.fstat(fh.fileno()).st_size)
+            if size > MAX_READ:
+                return {"path": rel, "binary": False, "tooLarge": True, "size": size, "content": ""}
     encoding = _source_encoding(data)
     if b"\0" in data[:8000] and encoding not in ("utf-16-le", "utf-16-be"):
         return {"path": rel, "binary": True, "size": len(data), "content": ""}
@@ -1913,10 +2553,16 @@ CLEAN_SUMMARY = re.compile(r"\b(?:0|no)\s+(?:errors?|exceptions?|failures?|faile
 
 class _LogDiagnostics:
     """Parse a stream once, carrying traceback frames between output lines."""
+    LIMIT = 512
+
     def __init__(self, root: str):
         self.root = root
         self.frame = None
         self.items = {}
+        self.warning_keys = []
+        self.omitted = 0
+        self.version = 0
+        self.has_error = False
 
     def feed(self, line: str) -> None:
         s = line.strip()
@@ -1958,12 +2604,23 @@ class _LogDiagnostics:
             file, row = self.frame
             self.frame = None
             msg, sev, col = s, "error", 1
-        key = (file, row, col, sev, msg)
-        if key not in self.items:
-            if len(self.items) >= 20000:
-                del self.items[next(iter(self.items))]
-            self.items[key] = {"file": file, "line": row, "col": col, "severity": sev,
-                               "message": msg, "source": "run"}
+        if sev == "error":
+            self.has_error = True
+        key = (file, row, col, sev, msg if len(msg) <= 1024 else hashlib.sha256(msg.encode()).digest())
+        if key in self.items:
+            return
+        if len(self.items) >= self.LIMIT:
+            self.omitted += 1
+            if sev != "error" or not self.warning_keys:
+                return
+            del self.items[self.warning_keys.pop()]
+        if sev == "warning":
+            self.warning_keys.append(key)
+        if len(msg) > 1024:
+            msg = msg[:768] + " …（诊断已截断）… " + msg[-224:]
+        self.items[key] = {"file": file, "line": row, "col": col, "severity": sev,
+                           "message": msg, "source": "run"}
+        self.version += 1
 
 
 def parse_problems(text: str, root: str) -> list[dict]:
@@ -2012,15 +2669,15 @@ def check_files(root: str, files: list[str], stop: threading.Event | None = None
 
     ruff = shutil.which("ruff")
     if py and ruff:
-        for chunk in _chunks(py, 200):
+        for chunk in _ruff_batches(py):
             if stop and stop.is_set():
                 return probs
-            r = subprocess.run([ruff, "check", "--output-format=json", "--no-cache", "--exit-zero",
-                                "--select", "E9,F63,F7,F82,F401,F811,F821,F841", *chunk],
-                               cwd=root, capture_output=True, creationflags=NO_WINDOW)
             try:
+                r = subprocess.run([ruff, "check", "--output-format=json", "--no-cache", "--exit-zero",
+                                    "--select", "E9,F63,F7,F82,F401,F811,F821,F841", "--", *chunk],
+                                   cwd=root, capture_output=True, creationflags=NO_WINDOW)
                 if r.returncode:
-                    probs += _compile_py(root, chunk)
+                    probs += _compile_py(root, chunk, stop, skipped)
                     continue
                 for d in json.loads(r.stdout.decode("utf-8", "replace")):
                     code = d.get("code") or "syntax"
@@ -2029,11 +2686,10 @@ def check_files(root: str, files: list[str], stop: threading.Event | None = None
                                   "line": d["location"]["row"], "col": d["location"]["column"],
                                   "severity": sev, "message": f"{code}: {d['message']}",
                                   "source": "ruff"})
-            except ValueError:
-                py_fallback = chunk
-                probs += _compile_py(root, py_fallback)
+            except (OSError, ValueError):
+                probs += _compile_py(root, chunk, stop, skipped)
     elif py:
-        probs += _compile_py(root, py)
+        probs += _compile_py(root, py, stop, skipped)
 
     node = shutil.which("node")
     if node:
@@ -2055,10 +2711,14 @@ def check_files(root: str, files: list[str], stop: threading.Event | None = None
             return probs
         full = os.path.join(root, f)
         try:
-            if os.path.getsize(full) > MAX_READ:
+            with open(full, "rb") as stream:
+                raw = stream.read(MAX_READ + 1)
+            if len(raw) > MAX_READ:
                 skipped[f] = "超过内置检查大小限制"
                 continue
-            json.loads(Path(full).read_bytes())
+            json.loads(raw)
+        except RecursionError:
+            skipped[f] = "超过内置 JSON 解析深度"
         except ValueError as e:
             if f.endswith(("tsconfig.json", "jsconfig.json")) or "/.vscode/" in f"/{f}":
                 skipped[f] = "请用项目工具检查 JSONC"
@@ -2071,12 +2731,20 @@ def check_files(root: str, files: list[str], stop: threading.Event | None = None
     return probs
 
 
-def _compile_py(root: str, files: list[str]) -> list[dict]:
+def _compile_py(root: str, files: list[str], stop, skipped) -> list[dict]:
     out = []
     for f in files:
+        if stop and stop.is_set():
+            break
         try:
-            src = Path(root, f).read_bytes()
+            with Path(root, f).open("rb") as stream:
+                src = stream.read(MAX_READ + 1)
+            if len(src) > MAX_READ:
+                skipped[f] = "超过内置检查大小限制"
+                continue
             compile(src, f, "exec", dont_inherit=True)
+        except RecursionError:
+            skipped[f] = "超过内置 Python 编译深度"
         except SyntaxError as e:
             out.append({"file": f, "line": e.lineno or 1, "col": e.offset or 1, "severity": "error",
                         "message": f"{type(e).__name__}: {e.msg}", "source": "python"})
@@ -2086,9 +2754,18 @@ def _compile_py(root: str, files: list[str]) -> list[dict]:
     return out
 
 
-def _chunks(seq: list, n: int):
-    for i in range(0, len(seq), n):
-        yield seq[i:i + n]
+def _ruff_batches(files):
+    # Windows CreateProcess limits command lines in UTF-16 code units.
+    batch, size = [], 0
+    for name in files:
+        width = len(subprocess.list2cmdline([name]).encode("utf-16-le", "surrogatepass")) // 2 + 1
+        if batch and (len(batch) == 200 or size + width > 24000):
+            yield batch
+            batch, size = [], 0
+        batch.append(name)
+        size += width
+    if batch:
+        yield batch
 
 
 def run_check_command(proj: dict, timeout: int = 300) -> tuple[int, str, list[dict]]:
@@ -2097,6 +2774,9 @@ def run_check_command(proj: dict, timeout: int = 300) -> tuple[int, str, list[di
     result = run_once(proj, proj["check"], timeout)
     out = "\n".join(line["t"] for line in result["lines"])
     probs = [{**p, "source": "check"} for p in result["problems"]]
+    if result["omittedProblems"]:
+        probs.append({"file": "", "line": 0, "col": 0, "severity": "warning", "source": "check",
+                      "message": f"诊断展示已达上限，已省略 {result['omittedProblems']} 条诊断输出。"})
     if result["alive"]:
         probs.append({"file": "", "line": 0, "col": 0, "severity": "error",
                       "message": f"检查超过 {timeout} 秒，已停止，未取得完成结果", "source": "check"})
@@ -2105,8 +2785,8 @@ def run_check_command(proj: dict, timeout: int = 300) -> tuple[int, str, list[di
 
 
 def full_check(proj: dict, with_command: bool = True) -> dict:
-    files = [f for f in list_files(proj["path"]) if Path(f).suffix in CHECKABLE]
     t0 = time.time()
+    files = [f for f in iter_files(proj["path"]) if Path(f).suffix in CHECKABLE]
     skipped = {}
     probs = check_files(proj["path"], files, skipped=skipped)
     output = ""
@@ -2141,12 +2821,14 @@ class Watcher:
 
     def __init__(self, proj: dict):
         self.proj = proj
+        self.id = uuid.uuid4().hex
         self.problems: dict[str, list[dict]] = {}
         self.checked_files: set[str] = set()
+        self.skipped_files: set[str] = set()
         self.version = 0
         self.last_run = 0.0
         self.state = "starting"
-        self._mtimes: dict[str, float] = {}
+        self._mtimes: dict[str, tuple[int, int]] = {}
         self._stop = threading.Event()
         self._lock = threading.Lock()
         threading.Thread(target=self._loop, daemon=True).start()
@@ -2154,30 +2836,40 @@ class Watcher:
     def stop(self) -> None:
         self._stop.set()
 
-    def snapshot(self) -> dict:
+    def snapshot(self, known_version: int | None = None) -> dict:
         with self._lock:
-            flat = [p for ps in self.problems.values() for p in ps]
             version, state, checked_at = self.version, self.state, self.last_run
             count = len(self.checked_files)
+            result = {"id": self.id, "version": version, "state": state, "checkedAt": checked_at,
+                      "files": count, "skipped": len(self.skipped_files)}
+            if version == known_version:
+                return result
+            flat = [p for ps in self.problems.values() for p in ps]
         flat.sort(key=lambda p: (p["severity"] != "error", p["file"], p["line"]))
-        return {"version": version, "state": state, "problems": flat, "checkedAt": checked_at, "files": count}
+        return {**result, "problems": flat}
 
-    def _scan(self) -> dict[str, float]:
+    def _scan(self) -> dict[str, tuple[int, int]]:
         if not os.path.isdir(self.proj["path"]):
             raise HubError("项目目录不存在")
         res = {}
-        for f in list_files(self.proj["path"]):
-            if Path(f).suffix in CHECKABLE:
-                try:
-                    res[f] = os.path.getmtime(os.path.join(self.proj["path"], f))
-                except OSError:
-                    pass
+        with closing(iter_files(self.proj["path"])) as files:
+            for f in files:
+                if self._stop.is_set():
+                    break
+                if Path(f).suffix in CHECKABLE:
+                    try:
+                        stat = os.stat(os.path.join(self.proj["path"], f))
+                        res[f] = (stat.st_mtime_ns, stat.st_size)
+                    except OSError:
+                        pass
         return res
 
     def _apply(self, files: list[str], probs: list[dict], removed: list[str], skipped: dict) -> None:
         with self._lock:
             self.checked_files.update(files)
             self.checked_files.difference_update(removed, skipped)
+            self.skipped_files.difference_update(files, removed)
+            self.skipped_files.update(skipped)
             for f in files + removed:
                 self.problems.pop(f, None)
             for p in probs:
@@ -2187,28 +2879,33 @@ class Watcher:
             self.state = "watching"
 
     def _loop(self) -> None:
-        last_list = 0.0
         while not self._stop.is_set():
+            delay = 1.5
             try:
-                if time.time() - last_list > 1.5:
-                    mt = self._scan()
-                    last_list = time.time()
-                    changed = [f for f, m in mt.items() if self._mtimes.get(f) != m]
-                    removed = [f for f in self._mtimes if f not in mt]
-                    if changed or removed or not self.last_run:
-                        with self._lock:
-                            self.state = "checking"
-                        skipped = {}
-                        probs = check_files(self.proj["path"], changed, self._stop, skipped=skipped)
-                        self._apply(changed, probs, removed, skipped)
-                        self._mtimes = mt
-                    else:
-                        with self._lock:
-                            self.state = "watching"
+                started = time.monotonic()
+                mt = self._scan()
+                if self._stop.is_set():
+                    return
+                # Let large traversals leave time for Git, editors and builds on the same disk.
+                delay = min(30.0, max(delay, 2 * (time.monotonic() - started)))
+                changed = [f for f, m in mt.items() if self._mtimes.get(f) != m]
+                removed = [f for f in self._mtimes if f not in mt]
+                if changed or removed or not self.last_run:
+                    with self._lock:
+                        self.state = "checking"
+                    skipped = {}
+                    probs = check_files(self.proj["path"], changed, self._stop, skipped=skipped)
+                    if self._stop.is_set():
+                        return
+                    self._apply(changed, probs, removed, skipped)
+                    self._mtimes = mt
+                else:
+                    with self._lock:
+                        self.state = "watching"
             except Exception as e:  # keep watching even if one round fails
                 with self._lock:
                     self.state = f"error: {e}"
-            self._stop.wait(0.5)
+            self._stop.wait(delay)
 
 
 # ------------------------------------------------------------------ runner
@@ -2259,10 +2956,6 @@ class Run:
         stream = self.proc.stdout
         for raw in iter(lambda: stream.readline(16384), b""):
             clipped = len(raw) == 16384 and not raw.endswith(b"\n")
-            if clipped:
-                while chunk := stream.readline(16384):
-                    if chunk.endswith(b"\n"):
-                        break
             for enc in ("utf-8", "gbk"):
                 try:
                     text = raw.decode(enc)
@@ -2283,6 +2976,12 @@ class Run:
                     self.log_chars -= sum(len(line["t"]) for line in self.lines[:drop])
                     del self.lines[:drop]
                     self.first_line += drop
+            # Publish the bounded prefix immediately, even if the tool waits before
+            # terminating a long progress line. Keep one cursor position per line.
+            if clipped:
+                while chunk := stream.readline(16384):
+                    if chunk.endswith(b"\n"):
+                        break
         self.proc.stdout.close()
         self._eof.set()
 
@@ -2316,21 +3015,37 @@ class Run:
     def running(self) -> bool:
         return not self.finished.is_set()
 
-    def output(self, start: int = 0) -> dict:
+    def output(self, start: int = 0, *, tail: int | None = None, known_problems: int | None = None) -> dict:
         with self._lock:
             total = self.first_line + len(self.lines)
             start = min(max(self.first_line, start), total)
+            if tail is not None:
+                # The desktop console follows the most recent output after a burst.
+                # Bound both the number of DOM rows and a batch of unusually long lines.
+                lower = max(start, total - tail)
+                chars = 0
+                start = total
+                while start > lower:
+                    size = len(self.lines[start - self.first_line - 1]["t"])
+                    if chars + size > 96 * 1024:
+                        break
+                    chars += size
+                    start -= 1
             lines = self.lines[start - self.first_line:]
-            problems = list(self.diagnostics.items.values())
             running, code, ended, stopped = self.running, self.code, self.ended, self.stopped
-        if code and not stopped and not any(p["severity"] == "error" for p in problems):
+            exit_problem = bool(code) and not stopped and not self.diagnostics.has_error
+            version = 2 * self.diagnostics.version + int(exit_problem)
+            problems = None if known_problems == version else list(self.diagnostics.items.values())
+            omitted = self.diagnostics.omitted
+            failed = bool(code) or self.diagnostics.has_error
+        if problems is not None and exit_problem:
             problems.append({"file": "", "line": 0, "col": 0, "severity": "error",
                              "message": f"进程退出码 {code}，详见运行输出", "source": "run"})
-        failed = bool(code) or any(p["severity"] == "error" for p in problems)
         state = "running" if running else "stopped" if stopped else "failed" if failed else "completed"
         return {"id": self.id, "command": self.command, "running": running, "code": code, "state": state,
                 "started": self.started, "ended": ended, "stopped": stopped, "lines": lines,
-                "from": start, "next": total, "problems": problems}
+                "from": start, "next": total, "problemsVersion": version, "omittedProblems": omitted,
+                **({"problems": problems} if problems is not None else {})}
 
 
 def run_once(proj: dict, command: str | None = None, timeout: float = 30) -> dict:

@@ -21,6 +21,7 @@ python hub.py find 接口 --group "后台服务" --kind python --json
 python hub.py find --tag 发布 --tag 客户端 --json
 python hub.py find --missing --json    # 找到目录已失效的登记
 python hub.py status <项目>            # 当前分支 + 未提交改动
+python hub.py status <项目> --change-limit 100 --change-offset 0 --json
 python hub.py add <目录> --group "分组名"   # 登记新项目（分组不存在会自动创建）
 python hub.py scan <用户主目录> --add    # 扫描目录（向下 2 层），把找到的项目都登记为未分组
 ```
@@ -30,6 +31,8 @@ JSON 数组按匹配结果返回，空数组表示没有匹配。按分组和路
 `ref`（例如 `id:订单服务-2`）原样传给 `tag`、`commit`、`push`。普通名称或 ID
 匹配到多个项目时，退出码为 2，JSON 中的 `candidates` 列出每个项目的引用、分组和路径。
 标签可跨分组使用，支持中文，英文字母忽略大小写。
+
+大型工作区可在 `hub_status` 传入 `changeLimit` 和 `changeOffset`，按回执的 `nextChangeOffset` 读取下一页。`changeCount` 是读取当时的完整变更数。只需要分支基线时，设置 `changeLimit: 0`；提交前仍以选定文件和 `expectedHead` 核对范围。
 
 ```
 python hub.py tag <项目> --add 发布 --add 客户端 --json
@@ -65,10 +68,33 @@ python hub.py commit <项目> -b <分支> -m "说明" [文件 ...]
   **不切换工作区、不影响用户正在看的分支**。分支不存在时从 `HEAD`（或 `--base <ref>`）新建。
 - 不列文件 = 整个工作区快照（遵守 .gitignore）。建议 Agent 总是列出自己改过的文件。
 - 和目标分支相比没有变化时会拒绝（退出码 2）。
+- 对可能重复的提交使用 `--if-changed`（MCP 为 `ifChanged: true`）。选定范围没有改动时，回执为 `status=no_changes`、`committed=false`，退出码 0。只有 `committed=true` 才有新提交、留言和可用的提交 SHA。
+- 多个 Agent 协作时，请在开始编辑时读取 `hub status <项目> --json` 或 `hub_status`，取目标分支的 `branches[].fullSha`，当前分支也可用 `headSha`。提交时列出文件并传 `--expect-head <完整 SHA>`（MCP 为 `expectedHead`）。新分支用建分支基准的完整 SHA。
+- 基线之后的快进只涉及其他文件时，Hub 会接在最新提交之后。若选定路径也已变化，回执给出 `code=commit_conflict`、`conflictingFiles` 及前后 SHA。先核对这些文件再提交。整工作区提交或历史改写都需要重新核对基线。
+- 多个工作树和 Hub 进程对同一 Git 仓库的提交会排队。独立仓库可以同时执行。
+- 排队期间源工作树被切换时，Hub 会返回 `commit_checkout_changed` 和前后的检出信息，请重新检查文件。工作树中的未提交编辑由同目录下的进程共享；两个 Agent 同时编辑同一文件时，使用各自的 Git worktree 可以保留两份编辑内容。
 - `--author "Name <email>"` 可标注作者。
 - 目标分支若在另一个 git worktree 中检出，会被拒绝——请到那个 worktree 里提交。
 
 推荐分支命名：`agent/<任务>`，用户在 Hub 网页的「历史」页按分支查看、合并。
+
+### 在网络共享上提交
+
+每笔逻辑改动在**第一次调用之前**生成并保存一个 UUID。CLI 用 `--request-id`，MCP 用 `hub_commit.requestId`。断线或进程退出后，重试时沿用原编号和原参数（含文件列表、目标、基线）。不同任务使用各自的编号。已有成功回执会返回原 SHA，同编号换参数会返回 `commit_request_mismatch`。
+
+```powershell
+$requestId = [guid]::NewGuid().ToString('N')
+# 将编号与这个任务一起保存。重试时只重复下一行。
+python hub.py commit id:my-project -b agent/report -m "更新报表" --request-id $requestId --if-changed report.py --json
+```
+
+- `repository_unavailable` 表示本次调用未能访问原挂载或等待到仓锁。恢复同一共享后按原编号重试。`network_commit_busy` 时也应保留编号。
+- `commit_outcome_unknown`、`committed: null` 表示写入结果待核对。重连后，Hub 会检查原提交的证据。已准备好的非检出分支提交可在原分支条件仍匹配时发布原 SHA。目标被他人推进或回退时，检查回执中的分支和前后 SHA。检出分支的写入缺少可验证的引用日志时，保留工作树和 `git reflog`，人工核对后再决定下一笔操作。
+- 等待中的网络提交默认最多等待 300 秒，可通过 `PROJECT_HUB_NETWORK_COMMIT_TIMEOUT` 指定秒数。已开始更新真实索引或分支的 Git 可能在后台收尾，请用原编号核实后再推送。桌面端“用原编号重试上次提交”会使用首次点击时的参数。
+- 收到 `requiresReview: true` 时暂停自动重试，对照回执中的候选 SHA、当前分支和已选文件。桌面页保留这条提示。核对完可点“已核对，结束本次重试”清除该页的待办，仓库会保留请求记录。
+- 生成文件快照时，Hub 把私有 Git 索引放在本机临时目录，提交对象和目标分支保存在共享仓库。若断线时还未读到所选文件，恢复后先核对这些文件仍是本次任务的版本，再用原编号重试。若共享盘持续拒绝读写，回执中的 `detail` 和 `files`（如有）可用于核对存储故障。
+- 若 `reason=git_lock_exists`，按 `gitLockFile` 核对是否仍有其他客户端在写。已返回 `committed: true`、`sha`，同时有 `requestReceiptPending` 或 `board.pending`，表示提交已确认，剩余是回执或留言登记。可用原编号复核，也可用 `board.retryArguments` 按 SHA 补记留言。
+- 请求记录保存在共享仓库的 `refs/project-hub/commit-requests/`。它们随仓库供使用其他 Hub 数据目录的 Agent 核对。普通分支推送保持原流程；镜像备份应保留这些引用以及 Git 引用日志。Hub 的登记、留言和程序目录可放在本机磁盘。
 
 ### 项目留言板
 
@@ -180,6 +206,7 @@ python hub.py check <项目> --no-command   # 只做快速内置检查
 
 内置检查：Python（装了 ruff 用 ruff，否则 `compile`）、JS（`node --check`）、JSON。
 项目的「检查命令」（如 `npx tsc --noEmit`、`pytest -x -q`）输出中的 `文件:行` 会被解析成问题。
+大批量构建输出按有限窗口展示，优先保留错误。`omittedProblems` 表示省略的诊断数量。判断运行结果时读取 `state`、`ok` 和退出码，日志窗口可能已经滚过最早的错误。
 
 ## 4. 运行并捕获报错
 

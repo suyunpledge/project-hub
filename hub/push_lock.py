@@ -1,4 +1,5 @@
 """An OS lock shared by Hub and the Git process that can still update the remote."""
+import errno
 import os
 import subprocess
 import time
@@ -22,16 +23,21 @@ def _open_locked(path):
     stream = path.open("a+b")
     try:
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    except OSError as exc:
         stream.close()
+        # Nonblocking flock on CIFS may report EACCES for a competing lock. An
+        # EACCES from path.open above is a real access failure and is propagated.
+        if exc.errno in (errno.EACCES, errno.EAGAIN):
+            raise BlockingIOError(errno.EAGAIN, "Lock held by another writer") from exc
         raise
     return stream
 
 
 @contextmanager
-def acquire(path, wait):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + 15
+def acquire(path, wait, *, timeout=15, create_parent=True):
+    if create_parent:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = None if timeout is None else time.monotonic() + timeout
     while True:
         try:
             stream = _open_locked(path)
@@ -39,7 +45,7 @@ def acquire(path, wait):
         except OSError as exc:
             if not isinstance(exc, BlockingIOError) and getattr(exc, "winerror", None) != 32:
                 raise
-            if not wait or time.monotonic() >= deadline:
+            if not wait or (deadline is not None and time.monotonic() >= deadline):
                 raise PushBusy from exc
             time.sleep(0.05)
     with stream:

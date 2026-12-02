@@ -87,6 +87,47 @@ class CommitPushHandoffTests(unittest.TestCase):
         drift = self.call("hub_push", receipt["nextPreviewArguments"], error=True)
         self.assertEqual((drift["code"], drift["actualSha"]), ("unexpected_local_sha", followup))
 
+    def test_baseline_accepts_disjoint_edits_and_identifies_overlapping_paths(self):
+        status = self.call("hub_status", {"project": self.ref})
+        base = status["headSha"]
+        self.assertEqual(next(b["fullSha"] for b in status["branches"] if b["ref"] == "refs/heads/main"), base)
+        peer_path = self.repo / "nested" / "peer.txt"
+        peer_path.parent.mkdir()
+        peer_path.write_bytes(b"peer result\n")
+        self.call("hub_commit", {"project": self.ref, "message": "peer", "files": ["nested/peer.txt"]})
+        local = self.repo / "local.txt"
+        local.write_text("my result\n", encoding="utf-8")
+        result = server.api_post("/api/projects/" + self.project["id"] + "/commit",
+                                 {"message": "mine", "expectedHead": base, "files": ["local.txt"]})
+        self.assertTrue(result["committed"])
+        self.assertEqual(core.git(str(self.repo), "show", "HEAD:nested/peer.txt"), "peer result\n")
+        peer_path.write_text("stale version\n", encoding="utf-8")
+        args = {"project": self.ref, "message": "stale", "expectedHead": base, "files": ["./nested"]}
+        conflict = self.call("hub_commit", args, error=True)
+        self.assertEqual((conflict["code"], conflict["reason"], conflict["conflictingFiles"]),
+                         ("commit_conflict", "overlapping_files", ["nested/peer.txt"]))
+        self.assertEqual((conflict["expectedHead"], conflict["actualHead"]), (base, result["sha"]))
+        self.assertEqual(core.git(str(self.repo), "diff", "--cached", "--name-only"), "")
+        self.assertEqual(core.git(str(self.repo), "rev-parse", "HEAD").strip(), result["sha"])
+        self.assertEqual(len(board.read(self.project)["entries"]), 2)
+        self.assertEqual(self.call("hub_commit", {k: v for k, v in args.items() if k != "files"},
+                                   error=True)["reason"], "whole_tree_changed")
+
+    def test_off_checkout_guard_and_empty_file_selection(self):
+        args = {"project": self.ref, "branch": "agent/shared", "message": "update"}
+        base = self.call("hub_status", {"project": self.ref})["headSha"]
+        (self.repo / "one.txt").write_text("one\n", encoding="utf-8")
+        self.call("hub_commit", {**args, "expectedHead": base, "files": ["one.txt"]})
+        (self.repo / "two.txt").write_text("two\n", encoding="utf-8")
+        result = self.call("hub_commit", {**args, "expectedHead": base, "files": ["two.txt"]})
+        check = self.call("hub_commit", {**args, "expectedHead": base, "files": ["one.txt"]}, error=True)
+        self.assertEqual(check["conflictingFiles"], ["one.txt"])
+        self.assertEqual(check["actualHead"], result["sha"])
+        self.assertEqual(core.git(str(self.repo), "rev-parse", "main").strip(), base)
+        self.assertEqual(self.call("hub_commit", {**args, "files": [], "ifChanged": True}, error=True)["error"],
+                         "请选择要提交的文件")
+        self.assertEqual(len(board.read(self.project)["entries"]), 2)
+
     def test_failed_note_and_detached_commit(self):
         board.path_for(self.project).write_text("broken JSON\n", encoding="utf-8")
         path = self.repo / "file.txt"

@@ -122,10 +122,26 @@ def relocate(ref: str, new_path: str) -> dict:
     key = core._path_key(full)
     with core.transaction() as reg:
         p = core._resolve_project(reg["projects"], ref)
-        other = next((o for o in reg["projects"] if o is not p and core._path_key(o["path"]) == key), None)
+        other = next((o for o in reg["projects"] if o is not p and core._registered_path_key(o) == key), None)
         if other:
             raise core.HubError(f"该目录已登记为项目 {other['id']}", code="path_taken", project=other["id"])
+        network = core.is_network_worktree(full, resolved=key)
+        if not network and p.get("networkWorktree") and (p.get("networkPath") == key or
+                os.path.normcase(os.path.normpath(full)) == os.path.normcase(os.path.normpath(p["path"]))):
+            raise core.HubError("原网络挂载当前不可用。请恢复连接后再重新定位此目录。", code="repository_unavailable")
         p["path"] = full
+        if network:
+            git_root = core._network_git_root(full, key)
+            if git_root:
+                p["networkGitRoot"] = git_root
+            elif key != p.get("networkPath"):
+                p.pop("networkGitRoot", None)
+            p["networkWorktree"] = True
+            p["networkPath"] = key
+        else:
+            p.pop("networkWorktree", None)
+            p.pop("networkPath", None)
+            p.pop("networkGitRoot", None)
         # a pending push preview was reviewed against the old folder
         reg.get("pushPreviews", {}).pop(p["id"], None)
         return p

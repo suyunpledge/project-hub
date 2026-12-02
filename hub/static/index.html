@@ -167,6 +167,11 @@
             <input id="src-filter" placeholder="筛选文件…">
           </div>
           <div id="tree" class="tree"></div>
+          <div id="file-pages" class="source-pages" hidden>
+            <button id="file-prev" class="ghost small" type="button">上一页</button>
+            <span id="file-range" class="muted"></span>
+            <button id="file-next" class="ghost small" type="button">下一页</button>
+          </div>
         </div>
         <div class="pane-right">
           <div class="file-bar">
@@ -191,6 +196,11 @@
             <span id="chg-sel-count" class="muted small"></span>
             <span class="spacer"></span><button id="btn-refresh-chg" class="ghost small"><svg class="ico"><use href="#i-refresh"/></svg>刷新</button></div>
           <div id="chg-list" class="list"></div>
+          <button id="retry-commit" type="button" class="ghost small" hidden>用原编号重试上次提交</button>
+          <p id="commit-review-reason" class="hint" hidden></p>
+          <button id="finish-commit-review" type="button" class="ghost small" hidden>已核对，结束本次重试</button>
+          <div id="chg-pages" class="pane-tools" hidden><button id="chg-prev" class="ghost small">上一页</button>
+            <span id="chg-range" class="hint"></span><button id="chg-next" class="ghost small">下一页</button></div>
           <form id="commit-form" class="commit-form">
             <label><span><svg class="ico sm"><use href="#i-branch"/></svg>提交到分支</span>
               <input id="cm-branch" list="branch-list" placeholder="当前分支">
@@ -212,6 +222,8 @@
         <div class="pane-left">
           <div class="pane-tools"><svg class="ico muted"><use href="#i-branch"/></svg><select id="hist-ref"></select></div>
           <div id="hist-list" class="list timeline"></div>
+          <div id="hist-pages" class="pane-tools" hidden><button id="hist-prev" class="ghost small">上一页</button>
+            <span id="hist-range" class="hint"></span><button id="hist-next" class="ghost small">下一页</button></div>
         </div>
         <div class="pane-right"><div id="hist-detail" class="viewer diff"></div></div>
       </div>

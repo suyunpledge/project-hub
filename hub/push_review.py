@@ -1,53 +1,31 @@
 """Review local Git objects and remote tips captured by a particular push preview."""
 from __future__ import annotations
 
-import json
+import sqlite3
 import subprocess
 import threading
 import time
 from concurrent.futures import Future
 
-from . import board, core, push_conflict, push_preview
+from . import board, core, git_view, push_conflict, push_preview
 
 
 def _compare(path: str, base: str | None, sha: str, *, file_limit=80, commit_limit=30) -> dict:
     if base == sha:
         return {"commitCount": 0, "fileCount": 0, "commits": [], "files": []}
     revision = f"{base}..{sha}" if base else sha
-    # A missing destination branch is compared with an empty tree in this repository's object format.
-    tree = base or core.git(path, "hash-object", "-t", "tree", "--stdin", input="").strip()
     count = int(core.git(path, "rev-list", "--count", revision, "--"))
-    entries = core.git(path, "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
-                       "--numstat", "-z", tree, sha, "--").rstrip("\0")
-    rows = entries.split("\0") if entries else []
-    removed = set(core.git(path, "diff", "--no-renames", "--diff-filter=D", "--name-only", "-z",
-                           tree, sha, "--").split("\0")) if base and rows else set()
-    files = []
-    for row in rows[:file_limit]:
-        added, deleted, name = row.split("\t", 2)
-        files.append({"path": name, "added": added, "deleted": deleted,
-                      "revision": base if name in removed else sha})
     return {"commitCount": count, "commits": core.git_log(path, revision, commit_limit),
-            "fileCount": len(rows), "files": files}
+            **git_view.range_stats(path, base, sha, file_limit)}
 
 
 def board_goal(project: dict, sha: str) -> dict:
     """An older release branch may have a note outside the board's recent activity window."""
-    path = board.path_for(project)
     try:
-        if not path.is_file():
-            return {}
-        with core._reg_lock, core._file_lock(), path.open(encoding="utf-8") as stream:
-            for line in stream:
-                if sha not in line:
-                    continue
-                try:
-                    entry = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(entry, dict) and entry.get("sha") == sha and entry.get("goal"):
-                    return {"boardGoal": entry["goal"]}
-    except (OSError, UnicodeError, core.HubError):
+        entry = board.find_entry(project, sha)
+        if entry and entry.get("goal"):
+            return {"boardGoal": entry["goal"]}
+    except (OSError, ValueError, sqlite3.Error, core.HubError):
         pass
     return {}
 

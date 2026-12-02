@@ -1,6 +1,7 @@
 """Project Hub HTTP server (127.0.0.1 only) — JSON API + static UI + project preview."""
 from __future__ import annotations
 
+import codecs
 import json
 import mimetypes
 import os
@@ -73,13 +74,28 @@ def api_get(path: str, q: dict) -> object:
         if sub == "":
             return {**proj, "detect": core.detect(root), "gitInfo": core.git_info(root)}
         if sub == "files":
+            if one("view") == "page":
+                return core.file_page(root, one("ref") or None, one("q", ""),
+                                      int(one("offset", "0")), int(one("limit", "300")))
             return core.list_files(root, one("ref") or None)
         if sub == "file":
             return core.read_file(root, one("path"), one("ref") or None)
         if sub == "log":
-            return core.git_log(root, one("ref", "HEAD"), int(one("n", "80")), one("path"))
+            ref = one("ref") or "HEAD"
+            if "pageSize" in q:
+                size, offset = int(one("pageSize")), int(one("offset", "0"))
+                if not 1 <= size <= 200 or offset < 0:
+                    raise core.HubError("历史记录每页支持 1 至 200 项，起始位置不能为负。")
+                return core.git_log_page(root, ref, size, offset, one("path"))
+            n = int(one("n", "80"))
+            if n < 0:
+                raise core.HubError("历史记录条数不能为负。")
+            return core.git_log(root, ref, n, one("path"))
         if sub == "commit":
-            return core.git_show_commit(root, one("sha"))
+            limit = int(one("fileLimit")) if "fileLimit" in q else None
+            if limit is not None and limit < 0:
+                raise core.HubError("文件条数不能为负。")
+            return core.git_show_commit(root, one("sha") or "HEAD", file_limit=limit)
         if sub == "push-review":
             return push_review.read(proj, one("previewId"), status_only=one("statusOnly") == "1",
                                     wait_seconds=float(one("wait", "0") or 0))
@@ -88,16 +104,22 @@ def api_get(path: str, q: dict) -> object:
         if sub == "board":
             return board.read(proj)
         if sub == "diff":
-            return {"diff": core.git_diff(root, one("path"), one("staged") == "1")}
+            return core.git_diff_preview(root, one("path"), one("staged") == "1")
         if sub == "problems":
             w = WATCHERS.get(proj["id"])
-            return w.snapshot() if w else {"state": "off", "problems": [], "version": 0}
+            if not w:
+                return {"state": "off", "problems": [], "version": 0}
+            known = int(one("version")) if one("id") == w.id and one("version") else None
+            return w.snapshot(known)
         if sub == "run":
             run = RUNS.get(proj["id"])
             if not run:
                 return {"running": False, "lines": [], "next": 0, "problems": [], "id": None}
-            cursor = int(one("from", "0")) if one("id", run.id) == run.id else 0
-            return run.output(cursor)
+            same_run = one("id", run.id) == run.id
+            cursor = int(one("from", "0")) if same_run else 0
+            tail = min(1000, max(1, int(one("tail")))) if one("tail") else None
+            known = int(one("problemsVersion")) if one("id") == run.id and one("problemsVersion") else None
+            return run.output(cursor, tail=tail, known_problems=known)
     raise core.HubError(f"未知接口：{path}")
 
 
@@ -164,8 +186,12 @@ def api_post(path: str, body: dict) -> object:
             core.git_init(root)
             return {"ok": True}
         if action == "commit":
+            if "expectedHead" in body and body["expectedHead"] is None:
+                raise core.HubError("expectedHead 需要完整提交 SHA。", code="invalid_expected_head")
             return board.commit(proj, body.get("branch", ""), body["message"],
-                                body.get("files"), body.get("base"), body.get("author"), goal=body.get("goal"))
+                                body.get("files"), body.get("base"), body.get("author"), goal=body.get("goal"),
+                                expected_head=body.get("expectedHead"), if_changed=body.get("ifChanged", False),
+                                request_id=body.get("requestId"))
         if action == "checkout":
             core.checkout(root, body["branch"], bool(body.get("create")))
             return {"ok": True}
@@ -257,6 +283,35 @@ def _stop_all(pid: str) -> None:
         w.stop()
 
 
+def _preview_charset(fh, size):
+    """Recognize the supported source encodings without buffering a large text asset."""
+    first = fh.read(min(size, 65536))
+    if len(first) == size:
+        result = core._source_encoding(first)
+    else:
+        if first.startswith((b"\xff\xfe", b"\xfe\xff")):
+            names = ["utf-16-le" if first.startswith(b"\xff\xfe") else "utf-16-be"]
+        else:
+            names = [] if b"\0" in first[:8000] else ["utf-8", "gbk"]
+        decoders = {name: codecs.getincrementaldecoder(name)() for name in names}
+        chunk, remaining = first, size - len(first)
+        while decoders:
+            for name, decoder in list(decoders.items()):
+                try:
+                    decoded = decoder.decode(chunk, final=not remaining)
+                    if name.startswith("utf-16") and "\0" in decoded:
+                        del decoders[name]
+                except UnicodeDecodeError:
+                    del decoders[name]
+            if not remaining or not chunk:
+                break
+            chunk = fh.read(min(remaining, 65536))
+            remaining -= len(chunk)
+        result = next(iter(decoders), None)
+    fh.seek(0)
+    return {"utf-8-sig": "utf-8", "utf-16-le": "utf-16le", "utf-16-be": "utf-16be"}.get(result, result)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "ProjectHub/1.0"
 
@@ -287,7 +342,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, fn())
         except core.HubError as e:
             if (e.details.get("conflict") or e.details.get("reason") == "superseded"
-                    or e.details.get("code") in ("preview_already_pushed", "preview_declined", "run_changed")
+                    or e.details.get("requestId") or e.details.get("code") in ("preview_already_pushed", "preview_declined", "run_changed")
                     or (e.details.get("status") == "reconcile" and e.details.get("destinations"))):
                 self._json(409, {**e.details, "error": str(e)})
             else:
@@ -336,12 +391,23 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404, b"not found", "text/plain")
         ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
         with open(full, "rb") as fh:
-            data = fh.read()
-        if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
-            encoding = core._source_encoding(data)
-            if encoding:
-                ctype += "; charset=" + {"utf-8-sig": "utf-8", "utf-16-le": "utf-16le", "utf-16-be": "utf-16be"}.get(encoding, encoding)
-        self._send(200, data, ctype)
+            size = os.fstat(fh.fileno()).st_size
+            if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
+                encoding = _preview_charset(fh, size)
+                if encoding:
+                    ctype += "; charset=" + encoding
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(size))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                remaining = size
+                while remaining and (chunk := fh.read(min(remaining, 65536))):
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                return
 
     def _preview(self, rest: str) -> None:
         pid, _, rel = rest.partition("/")

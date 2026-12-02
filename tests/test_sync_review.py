@@ -108,6 +108,32 @@ class SyncReviewTests(unittest.TestCase):
         self.assertEqual(result["status"], "up_to_date")
         self.assertEqual(core.sync_branch(self.project)["sha"], self.remote)
 
+    def test_large_range_preserves_visible_revisions_and_counts_every_file(self):
+        bulk = 12000
+        # Populate Git trees directly so the host file system never needs 24,000 test files.
+        header = b"commit refs/heads/many\ncommitter QA <qa@example.invalid> 1000000000 +0000\n"
+        stream = [b"blob\nmark :1\ndata 2\nx\n\nblob\nmark :2\ndata 1\n\x00\nblob\nmark :3\ndata 0\n\n",
+                  header, b"data 4\nbase\nM 100644 :2 00-deleted.bin\nM 100644 :3 01-empty.txt\n"]
+        stream.extend(f"M 100644 :1 retired/{i:05}.txt\n".encode() for i in range(bulk))
+        stream.extend([b"\n", header, b"data 3\ntip\nD 00-deleted.bin\nD 01-empty.txt\nM 100644 :2 02-added.bin\n"])
+        stream.extend(f"D retired/{i:05}.txt\nM 100644 :1 current/{i:05}.txt\n".encode() for i in range(bulk))
+        subprocess.run(["git", "-C", str(self.repo), "fast-import", "--quiet"], input=b"".join(stream) + b"\n",
+                       check=True, timeout=60)
+        base = self.git(self.repo, "rev-parse", "many^")
+        tip = self.git(self.repo, "rev-parse", "many")
+        summary = core._build_preflight_summary(self.project, str(self.repo), "many", tip,
+                                                [base, None, base, tip], ["A", "B", "C", "D"], False)
+        existing, created, current = summary["comparisons"]
+        self.assertEqual((existing["destinations"], existing["fileCount"], len(existing["files"])),
+                         (["A", "C"], 2 * bulk + 3, 25))
+        self.assertEqual([(row["path"], row["added"], row["deleted"], row["revision"])
+                          for row in existing["files"][:3]],
+                         [("00-deleted.bin", "-", "-", base), ("01-empty.txt", "0", "0", base),
+                          ("02-added.bin", "-", "-", tip)])
+        self.assertEqual((created["commitCount"], created["fileCount"], len(created["files"])), (2, bulk + 1, 25))
+        self.assertTrue(all(row["revision"] == tip for row in created["files"]))
+        self.assertEqual((current["fileCount"], current["files"]), (0, []))
+
     def test_conflicting_rebase_preserves_checkout_and_returns_path(self):
         self.commit(self.repo, "incoming.txt", "local conflict")
         before = self.git(self.repo, "rev-parse", "HEAD")

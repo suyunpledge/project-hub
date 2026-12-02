@@ -101,6 +101,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = sp.add_parser("ungroup", help="移回「未分组」")
     s.add_argument("projects", nargs="+")
     s = sp.add_parser("status", help="分支与未提交改动")
+    s.add_argument("--change-limit", type=int, help="最多列出多少个变更（0 表示只取计数和分支）")
+    s.add_argument("--change-offset", type=int, default=0, help="跳过前面多少个变更")
     s.add_argument("project")
     s = sp.add_parser("commit", help="提交到指定分支")
     s.add_argument("project")
@@ -109,6 +111,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--base")
     s.add_argument("--author")
     s.add_argument("--allow-empty", action="store_true")
+    s.add_argument("--if-changed", action="store_true", help="选定范围没有改动时返回成功的空操作回执")
+    s.add_argument("--request-id", help="同一逻辑提交复用同一编号；断线后按原参数重试")
+    s.add_argument("--expect-head", help="开始编辑时目标分支的完整 SHA；并发快进只接纳互不重叠的文件")
     s.add_argument("--goal", help="留言板中的改动目标，默认采用提交说明")
     s.add_argument("files", nargs="*")
     s = sp.add_parser("board", help="打开项目留言板或按已有提交补记目标和范围")
@@ -209,7 +214,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    a = build_parser().parse_args(argv)
+    parser = build_parser()
+    a, extra = parser.parse_known_args(argv)
+    if extra:
+        # Older argparse versions stop consuming a trailing '*' positional when
+        # commit options separate the project from the selected files.
+        if a.cmd == "commit" and (extra[0] == "--" or all(not arg.startswith("-") for arg in extra)):
+            a.files.extend(extra[1:] if extra[0] == "--" else extra)
+        else:
+            parser.error("unrecognized arguments: " + " ".join(extra))
     if a.data:
         core.DATA_DIR = core.Path(a.data).resolve()
         core.REGISTRY_FILE = core.DATA_DIR / "hub.json"
@@ -292,16 +305,27 @@ def main(argv: list[str] | None = None) -> int:
             out(r, j, f"已移回未分组：{', '.join(r['moved'])}")
         elif a.cmd == "status":
             p = core.find_project(a.project)
-            info = core.git_info(p["path"])
+            info = core.git_info(p["path"], change_limit=a.change_limit, change_offset=a.change_offset)
             if not info["git"]:
                 out(info, j, "不是 git 仓库")
             else:
-                ch = "\n".join(f"  {c['label']:<4} {c['path']}" for c in info["changes"]) or "  （工作区干净）"
+                ch = "\n".join(f"  {c['label']:<4} {c['path']}" for c in info["changes"])
+                if info["changeCount"] != len(info["changes"]):
+                    ch = f"共 {info['changeCount']} 项改动，本页显示 {len(info['changes'])} 项。\n" + ch
+                elif not ch:
+                    ch = "  （工作区干净）"
                 out(info, j, f"分支 {info['branch']} @ {info['head']}\n{ch}")
         elif a.cmd == "commit":
             p = core.find_project(a.project)
-            r = board.commit(p, a.branch, a.message, a.files or None, a.base, a.author, a.allow_empty, goal=a.goal)
-            out(r, j, f"已提交到 {r['branch']}：{r['sha']}\n{r['board']['message']}\n{r['board']['path']}")
+            r = board.commit(p, a.branch, a.message, a.files or None, a.base, a.author, a.allow_empty,
+                             goal=a.goal, expected_head=a.expect_head, if_changed=a.if_changed, request_id=a.request_id)
+            label = (f"已提交到 {r['branch']}：{r['sha']}\n{r['board']['message']}\n{r['board']['path']}"
+                     if r["committed"] else r["message"])
+            if r.get("replayed") or r.get("recovered"):
+                label = "已核实原请求的提交回执。\n" + label
+            if r.get("requestId"):
+                label += "\n请求编号：" + r["requestId"]
+            out(r, j, label)
         elif a.cmd == "board":
             p = core.find_project(a.project)
             if a.commit:
@@ -358,7 +382,10 @@ def main(argv: list[str] | None = None) -> int:
             r = core.run_once(p, a.command, a.timeout)
             tail = "\n".join(ln["t"] for ln in r["lines"][-60:])
             state = "达到观察时限，已停止；仅确认进程在时限内未退出" if r["alive"] else f"退出码 {r['code']}"
-            out(r, j, f"$ {r['command']}\n{tail}\n\n{state}\n" + fmt_problems(r["problems"]))
+            summary = fmt_problems(r["problems"])
+            if r["omittedProblems"]:
+                summary += f"\n已省略 {r['omittedProblems']} 条诊断输出。"
+            out(r, j, f"$ {r['command']}\n{tail}\n\n{state}\n{summary}")
             return 0 if r["ok"] else 1
         elif a.cmd == "set":
             p = core.update_project(core.find_project(a.project)["id"], {a.field: a.value})
@@ -447,6 +474,8 @@ def main(argv: list[str] | None = None) -> int:
     except core.HubError as e:
         conflict = e.details.get("conflict")
         text = f"错误：{e}" + ("\n" + push_conflict.describe(conflict) if conflict else "")
+        if e.details.get("requestId"):
+            text += "\n请求编号：" + e.details["requestId"]
         out({"error": str(e), **e.details}, j, text)
         return 2
     return 0

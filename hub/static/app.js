@@ -31,7 +31,7 @@ let lastSelected = null;
 const S = {
   reg: { groups: [], projects: [] }, cfg: {}, pid: null, proj: null, tab: "source",
   files: [], fileRef: "", openFile: null, openLine: null, editing: false, collapsed: new Set(JSON.parse(localStorage.hubCollapsed || "[]")),
-  expanded: {}, unchecked: new Set(), activity: null, problems: [], chgSel: null,
+  expanded: {}, selectedChanges: null, activity: null, problems: [], chgSel: null,
 };
 
 /* ------------------------------------------------------------ visual helpers */
@@ -242,6 +242,7 @@ function canLeaveFile() {
 
 function resetViewer() {
   S.openFile = null; S.fileContent = null; S.editing = false;
+  S.sourcePages = null; S.codePage = null;
   $("#editor").hidden = true; $("#viewer").hidden = false;
   $("#viewer").innerHTML = PLACEHOLDER; $("#file-name").textContent = ""; $("#file-icon").innerHTML = "";
   ["#btn-edit", "#btn-save", "#btn-file-code", "#btn-file-preview"].forEach((x) => ($(x).hidden = true));
@@ -251,10 +252,14 @@ async function selectProject(pid, keepTab = false) {
   if (pid === S.pid && S.proj) return;
   if (!canLeaveFile()) return;
   S.pid = pid;
+  showCommitRetry(pid);
+  changeOffset = 0;
+  historyPage = null;
+  $("#hist-pages").hidden = true;
   if (!keepTab) location.hash = pid;
-  S.openFile = null; S.fileRef = ""; S.expanded = Object.create(null); S.chgSel = null; S.unchecked = new Set();
+  S.openFile = null; S.fileRef = ""; S.expanded = Object.create(null); S.chgSel = null; S.selectedChanges = null;
   resetViewer();
-  S.proj = null; S.files = []; S.problems = []; S.boardBySha = new Map();
+  S.proj = null; S.files = []; S.filePage = null; $("#file-pages").hidden = true; S.problems = []; S.boardBySha = new Map();
   S.boardEntries = []; S.boardPath = ""; S.boardError = "";
   $("#board-copy-path").hidden = true;
   $("#board-body").textContent = "正在读取留言板…";
@@ -295,6 +300,7 @@ async function refreshProject() {
   const p = await api(`projects/${pid}`);
   if (pid !== S.pid || request < appliedProject) return;
   appliedProject = request;
+  const histRef = S.proj?.id === pid && S.tab === "history" ? $("#hist-ref").value : null;
   S.proj = p;
   $("#p-name").textContent = p.name;
   $("#p-path").textContent = p.path;
@@ -313,6 +319,7 @@ async function refreshProject() {
   $("#src-ref").innerHTML = `<option value="">工作区</option>` + refs.map((r) => `<option value="${esc(r)}">⑂ ${esc(r)}</option>`).join("");
   selectRevision($("#src-ref"), S.fileRef);
   $("#hist-ref").innerHTML = refs.map((r) => `<option ${r === gi.branch ? "selected" : ""}>${esc(r)}</option>`).join("");
+  if (histRef) selectRevision($("#hist-ref"), histRef);
   $("#branch-list").innerHTML = refs.map((r) => `<option value="${esc(r)}">`).join("");
   if (!$("#run-cmd").dataset.touched || $("#run-cmd").dataset.pid !== S.pid) { $("#run-cmd").value = p.run || ""; $("#run-cmd").dataset.pid = S.pid; delete $("#run-cmd").dataset.touched; }
   $("#run-suggestions").innerHTML = p.detect.run ? `<option value="${esc(p.detect.run)}"></option>` : "";
@@ -333,7 +340,7 @@ function renderStats() {
     const opts = gi.branches.map((b) => `<option ${b.name === gi.branch ? "selected" : ""}>${esc(b.name)}</option>`).join("");
     const last = gi.branches.find((b) => b.name === gi.branch);
     // size to the longest branch name (bold text measures short in auto-width selects)
-    const longest = Math.max(gi.branch.length, ...gi.branches.map((b) => b.name.length));
+    const longest = gi.branches.reduce((length, b) => Math.max(length, b.name.length), gi.branch.length);
     html = card("#6d8cff", "branch", "当前分支", `<select id="branch-switch" title="切换工作区分支" style="width:calc(${(longest * 1.15).toFixed(1)}ch + 36px)">${opts || `<option>${esc(gi.branch)}</option>`}</select>`,
         `${gi.branches.length} 个分支` + (gi.ahead || gi.behind ? ` · ↑${gi.ahead} ↓${gi.behind}` : "")) +
       card(gi.changes.length ? "#fbbf24" : "#34d399", "diff", "未提交改动", gi.changes.length ? `${gi.changes.length} 个文件` : "工作区干净",
@@ -347,7 +354,7 @@ function renderStats() {
     : errs ? ["#f87171", "alert", "检查结果", `${errs} 个错误`, warns ? `${warns} 个警告` : ""]
     : run?.failed ? ["#f87171", "alert", "上次运行", `退出码 ${run.code}`, esc(run.command)]
     : warns ? ["#fbbf24", "alert", "检查结果", `${warns} 个警告`, ""]
-    : S.activity?.live?.state === "watching" && S.activity.live.files > 0 && !S.activity.watchError ? ["#34d399", "check", "检查结果", "未发现问题", "实时检查中"]
+    : S.activity?.live?.state === "watching" && S.activity.live.files > 0 && !S.activity.live.skipped && !S.activity.watchError ? ["#34d399", "check", "检查结果", "未发现问题", "实时检查中"]
     : ["#22d3ee", "pulse", "运行 / 检查", p.run ? "就绪" : "未配置命令", esc(p.run || "在「运行」页填写命令")];
   html += card(...status);
   $("#p-stats").innerHTML = html;
@@ -378,11 +385,23 @@ function switchTab(tab, token = null) {
 
 /* ------------------------------------------------------------ files */
 
-async function loadFiles() {
+let fileRequest = 0, fileFilterTimer;
+const FILE_PAGE_SIZE = 300;
+
+async function loadFiles(offset = 0, keepRevision = false) {
   const pid = S.pid, ref = S.fileRef;
-  const files = await api(`projects/${pid}/files?` + qs({ ref }));
-  if (pid !== S.pid || ref !== S.fileRef) return;
-  S.files = files;
+  const q = $("#src-filter").value.trim(), request = ++fileRequest;
+  const current = S.filePage;
+  const revision = keepRevision && current?.pid === pid && current.ref === ref ? current.revision : ref;
+  if (!offset) $("#file-pages").hidden = true;
+  const page = await api(`projects/${pid}/files?` + qs({ ref: revision || "", view: "page", q, offset, limit: FILE_PAGE_SIZE }));
+  if (request !== fileRequest || pid !== S.pid || ref !== S.fileRef || q !== $("#src-filter").value.trim()) return;
+  S.files = page.files; S.filePage = {...page, pid, ref};
+  $("#file-pages").hidden = !offset && page.nextOffset === null;
+  $("#file-prev").disabled = !offset;
+  $("#file-next").disabled = page.nextOffset === null;
+  $("#file-range").textContent = page.files.length ? `第 ${offset + 1}–${offset + page.files.length} 个文件` : "此页没有文件";
+  $("#tree").scrollTop = 0;
   renderTree();
 }
 
@@ -423,7 +442,7 @@ function buildTree(files) {
 
 function renderTree() {
   const q = $("#src-filter").value.trim().toLowerCase();
-  const files = q ? S.files.filter((f) => f.toLowerCase().includes(q)) : S.files;
+  const files = S.files;
   const marks = Object.create(null);
   if (!S.fileRef && S.proj?.gitInfo.git) for (const c of S.proj.gitInfo.changes) marks[c.path] = c.index === "?" ? "N" : "M";
   for (const p of S.problems) if (p.severity === "error") marks[p.file] = "E";
@@ -431,7 +450,6 @@ function renderTree() {
   tree.innerHTML = "";
   if (!files.length) { tree.innerHTML = `<div class="note muted" style="padding:12px">${q ? "没有匹配的文件" : "没有文件"}</div>`; return; }
   const frag = document.createDocumentFragment();
-  let count = 0;
   const walk = (node, prefix, depth) => {
     for (const name of Object.keys(node.dirs).sort((a, b) => a.localeCompare(b))) {
       const path = prefix + name;
@@ -443,7 +461,6 @@ function renderTree() {
       if (open) walk(node.dirs[name], path + "/", depth + 1);
     }
     for (const f of node.files.sort((a, b) => a.localeCompare(b))) {
-      if (++count > 5000) return;
       const name = f.slice(prefix.length);
       const m = marks[f];
       const el = h("div", { className: "tnode" + (f === S.openFile ? " sel" : "") },
@@ -467,7 +484,9 @@ const openFile = guard(async (path, line = null, searchText = null) => {
   for (let i = 1; i < parts.length; i++) S.expanded[parts.slice(0, i).join("/")] = true;
   renderTree();
   let f;
-  try { f = await api(`projects/${pid}/file?` + qs({ path, ref })); }
+  const index = S.filePage;
+  const revision = index?.pid === pid && index.ref === ref && index.revision ? index.revision : ref;
+  try { f = await api(`projects/${pid}/file?` + qs({ path, ref: revision })); }
   catch (error) {
     if (S.pid !== pid || S.fileRef !== ref || S.openFile !== path) return;
     $("#file-name").textContent = path;
@@ -495,7 +514,9 @@ const openFile = guard(async (path, line = null, searchText = null) => {
   const v = $("#viewer");
   if (f.binary) { v.innerHTML = `<div class="note">二进制文件（${f.size} 字节）</div>`; return; }
   if (f.tooLarge) {
-    v.replaceChildren(h("div", {className: "note", textContent: `文件大小 ${(f.size / 1048576).toFixed(1)} MB，完整内容可在 VS Code 中打开。`}));
+    const size = (f.size / 1048576).toFixed(1);
+    v.replaceChildren(h("div", {className: "note", textContent: ref ? `此版本文件大小 ${size} MB，超过源码预览上限。` :
+      `文件大小 ${size} MB，完整内容可在 VS Code 中打开。`}));
     if (searchText !== null) v.append(h("pre", {textContent: `搜索时的第 ${line} 行\n${searchText}`}));
     return;
   }
@@ -505,16 +526,41 @@ const openFile = guard(async (path, line = null, searchText = null) => {
   renderCode(v, f.content, path, line);
 });
 
-function renderCode(el, text, path, line) {
-  text = text.replace(/\r\n?/g, "\n");
+const SOURCE_PAGE_LINES = 500;
+
+function renderCode(el, text, path, line, page = null) {
+  if (!S.sourcePages || S.sourcePages.original !== text) {
+    const normalized = text.replace(/\r\n?/g, "\n"), offsets = [0];
+    let count = 1, pos = -1;
+    while ((pos = normalized.indexOf("\n", pos + 1)) !== -1) {
+      if (count % SOURCE_PAGE_LINES === 0) offsets.push(pos + 1);
+      count++;
+    }
+    S.sourcePages = {original: text, normalized, offsets, count};
+  }
+  const {normalized, offsets, count} = S.sourcePages;
+  const requested = page ?? S.codePage ?? Math.floor(((line || 1) - 1) / SOURCE_PAGE_LINES);
+  S.codePage = Math.max(0, Math.min(requested, offsets.length - 1));
+  const first = S.codePage * SOURCE_PAGE_LINES + 1;
+  const slice = normalized.slice(offsets[S.codePage], offsets[S.codePage + 1] === undefined ? undefined : offsets[S.codePage + 1] - 1);
   const probLines = new Map(S.problems.filter((p) => p.file === path).map((p) => [p.line, p]));
-  const lines = text.length < 400000 ? highlight(text, path) : text.split("\n").map(esc);
+  const lines = slice.length < 400000 ? highlight(slice, path) : slice.split("\n").map(esc);
   el.innerHTML = "<table>" + lines.map((l, i) => {
-    const pr = probLines.get(i + 1);
-    const cls = (i + 1 === line ? "hl " : "") + (pr ? "perr" : "");
-    return `<tr class="${cls}"${pr ? ` title="${esc(pr.message)}"` : ""}><td class="ln">${i + 1}</td><td class="cd">${l || " "}</td></tr>`;
+    const n = first + i, pr = probLines.get(n);
+    const cls = (n === line ? "hl " : "") + (pr ? "perr" : "");
+    return `<tr class="${cls}"${pr ? ` title="${esc(pr.message)}"` : ""}><td class="ln">${n}</td><td class="cd">${l || " "}</td></tr>`;
   }).join("") + "</table>";
-  if (line) el.querySelectorAll("tr")[line - 1]?.scrollIntoView({ block: "center" });
+  if (offsets.length > 1) {
+    const nav = h("div", {className: "source-pages"});
+    const prev = h("button", {className: "ghost small", textContent: "上一页", disabled: !S.codePage});
+    const next = h("button", {className: "ghost small", textContent: "下一页", disabled: S.codePage === offsets.length - 1});
+    prev.onclick = () => renderCode(el, text, path, line, S.codePage - 1);
+    next.onclick = () => renderCode(el, text, path, line, S.codePage + 1);
+    nav.append(prev, h("span", {textContent: `第 ${first}–${first + lines.length - 1} 行，共 ${count} 行`}), next);
+    el.prepend(nav);
+  }
+  if (page !== null) el.scrollTop = 0;
+  if (line && page === null) el.querySelectorAll("tr")[line - first]?.scrollIntoView({ block: "center" });
 }
 
 /* tiny syntax highlighter: tokenises the whole text, then splits tokens into lines */
@@ -563,24 +609,33 @@ function highlight(text, path) {
 
 /* ------------------------------------------------------------ changes / commit */
 
+const changePageSize = 200;
+let changeOffset = 0;
 function renderChanges() {
   const gi = S.proj?.gitInfo;
   const list = $("#chg-list");
   $("#no-git").hidden = !!gi?.git;
   $("#commit-form").hidden = !gi?.git;
-  if (!gi?.git) { list.innerHTML = ""; $("#chg-diff").innerHTML = ""; return; }
+  if (!gi?.git) { list.innerHTML = ""; $("#chg-diff").innerHTML = ""; $("#chg-pages").hidden = true; return; }
+  const count = gi.changes.length;
+  changeOffset = Math.min(changeOffset, Math.floor(Math.max(0, count - 1) / changePageSize) * changePageSize);
+  $("#chg-pages").hidden = count <= changePageSize;
+  $("#chg-prev").disabled = changeOffset === 0;
+  $("#chg-next").disabled = changeOffset + changePageSize >= count;
+  $("#chg-range").textContent = `${changeOffset + 1}–${Math.min(count, changeOffset + changePageSize)} / ${count}`;
   list.innerHTML = gi.changes.length ? "" : `<div class="ok-msg">${ico("check")}<b>工作区干净</b><span class="hint">没有未提交的改动</span></div>`;
   if (!S.chgSel || !gi.changes.some((c) => c.path === S.chgSel)) {
     $("#chg-diff").innerHTML = `<div class="placeholder"><div>${ico("diff")}<div>${gi.changes.length ? "点左侧文件查看差异" : "没有可查看的差异"}</div><div class="hint">勾选文件后可提交到当前或任意分支</div></div></div>`;
   }
-  for (const c of gi.changes) {
+  for (const c of gi.changes.slice(changeOffset, changeOffset + changePageSize)) {
     const row = h("div", { className: "row" + (S.chgSel === c.path ? " sel" : "") },
-      `<input type="checkbox" ${S.unchecked.has(c.path) ? "" : "checked"} data-path="${esc(c.path)}">${fileIcon(c.path.split("/").pop())}<span class="path" title="${esc(c.path)}">${esc(c.path)}</span><span class="spacer"></span><span class="lbl ${esc(c.label)}">${esc(c.label)}</span>`);
+      `<input type="checkbox" ${isChangeSelected(c) ? "checked" : ""} data-path="${esc(c.path)}">${fileIcon(c.path.split("/").pop())}<span class="path" title="${esc(c.path)}">${esc(c.path)}</span><span class="spacer"></span><span class="lbl ${esc(c.label)}">${esc(c.label)}</span>`);
     row.onclick = (ev) => { if (ev.target.tagName !== "INPUT") showDiff(c.path); };
     const check = row.querySelector("input");
     check.setAttribute("aria-label", c.path);
     check.onchange = () => {
-      if (check.checked) S.unchecked.delete(c.path); else S.unchecked.add(c.path);
+      if (!S.selectedChanges) S.selectedChanges = new Set(gi.changes.map((change) => change.path));
+      if (check.checked) S.selectedChanges.add(c.path); else S.selectedChanges.delete(c.path);
       syncSelectAll(gi.changes);
     };
     list.append(row);
@@ -590,8 +645,10 @@ function renderChanges() {
   updateCommitHint();
 }
 
+function isChangeSelected(change) { return !S.selectedChanges || S.selectedChanges.has(change.path); }
+
 function syncSelectAll(changes) {
-  const count = changes.filter((c) => !S.unchecked.has(c.path)).length;
+  const count = S.selectedChanges ? changes.reduce((n, change) => n + Number(isChangeSelected(change)), 0) : changes.length;
   const toggle = $("#chg-all");
   toggle.checked = count > 0 && count === changes.length;
   toggle.indeterminate = count > 0 && count < changes.length;
@@ -614,16 +671,16 @@ const showDiff = guard(async (path) => {
   $$("#chg-list .row").forEach((r) => r.classList.toggle("sel", r.querySelector("input")?.dataset.path === path));
   const d = await api(`projects/${S.pid}/diff?` + qs({ path }));
   if (pid !== S.pid || S.chgSel !== path) return;
-  $("#chg-diff").innerHTML = renderDiff(d.diff) || `<div class="note">没有可显示的差异</div>`;
+  $("#chg-diff").innerHTML = renderDiff(d.diff, d.truncated) || `<div class="note">没有可显示的差异</div>`;
 });
 
-function renderDiff(diff) {
+function renderDiff(diff, truncated = false) {
   if (!diff) return "";
   return "<pre>" + diff.split("\n").map((l) => {
     const c = l.startsWith("+++") || l.startsWith("---") || l.startsWith("diff ") || l.startsWith("index ") ? "meta" :
       l.startsWith("@@") ? "hunk" : l.startsWith("+") ? "add" : l.startsWith("-") ? "del" : "";
     return c ? `<span class="${c}">${esc(l)}</span>` : esc(l);
-  }).join("\n") + "</pre>";
+  }).join("\n") + "</pre>" + (truncated ? '<div class="note">差异较大，此处显示开头部分。完整差异可用 Git 查看。</div>' : "");
 }
 
 /* ------------------------------------------------------------ push review & agent board */
@@ -907,8 +964,8 @@ async function loadPushReview(token = null, receipt = null, notice = "") {
         const box = $(".diff", detail);
         box.textContent = "正在读取提交差异…";
         try {
-          const d = await api(endpoint + "/commit?" + qs({sha: detail.dataset.sha}));
-          box.innerHTML = renderDiff(d.diff) || `<div class="note">此提交没有可显示的文本差异</div>`;
+          const d = await api(endpoint + "/commit?" + qs({sha: detail.dataset.sha, fileLimit: 0}));
+          box.innerHTML = renderDiff(d.diff, d.truncated) || `<div class="note">此提交没有可显示的文本差异</div>`;
           if (d.diff.length >= 400000) box.append("仅显示差异的前 400000 个字符");
         } catch (e) { box.textContent = e.message; delete detail.dataset.loaded; }
       };
@@ -1064,13 +1121,23 @@ if ($("#board-copy-path")) $("#board-copy-path").onclick = guard(async () => {
 
 /* ------------------------------------------------------------ history */
 
-const loadHistory = guard(async (focusSha = null) => {
+const historyPageSize = 80;
+let historyPage = null, historyRequest = 0;
+const loadHistory = guard(async (focusSha = null, offset = 0, revision = null) => {
+  const request = ++historyRequest;
   if (focusSha) selectRevision($("#hist-ref"), focusSha);
   const pid = S.pid, ref = $("#hist-ref").value;
   $("#hist-detail").replaceChildren();
+  $("#hist-pages").hidden = true;
   if (!S.proj?.gitInfo.git) { $("#hist-list").innerHTML = `<div class="note muted" style="padding:12px">非 git 仓库</div>`; return; }
-  const log = await api(`projects/${pid}/log?` + qs({ ref: ref || "HEAD" }));
-  if (pid !== S.pid || ref !== $("#hist-ref").value) return;
+  const page = await api(`projects/${pid}/log?` + qs({ ref: revision || ref || "HEAD", pageSize: historyPageSize, offset }));
+  if (pid !== S.pid || request !== historyRequest || ref !== $("#hist-ref").value) return;
+  const log = page.commits;
+  historyPage = { pid, ref, offset, revision: page.revision };
+  $("#hist-pages").hidden = !offset && !page.hasMore;
+  $("#hist-prev").disabled = !offset;
+  $("#hist-next").disabled = !page.hasMore;
+  $("#hist-range").textContent = log.length ? `${offset + 1}–${offset + log.length}` : "";
   const list = $("#hist-list");
   list.innerHTML = log.length ? "" : `<div class="note muted" style="padding:12px">还没有提交</div>`;
   for (const c of log) {
@@ -1083,15 +1150,14 @@ const loadHistory = guard(async (focusSha = null) => {
     row.dataset.sha = c.sha;
     row.onclick = guard(async () => {
       $$("#hist-list .row").forEach((r) => r.classList.remove("sel")); row.classList.add("sel");
-      const d = await api(`projects/${pid}/commit?sha=${c.sha}`);
+      const d = await api(`projects/${pid}/commit?` + qs({ sha: c.sha, fileLimit: 0 }));
       if (pid !== S.pid || !row.isConnected || !row.classList.contains("sel")) return;
-      const adds = d.files.reduce((n, f) => n + (+f.add || 0), 0), dels = d.files.reduce((n, f) => n + (+f.del || 0), 0);
       const who = d.author.replace(/\s*<.*>$/, "");
       const boardGoal = S.boardBySha?.get(c.sha)?.goal;
       $("#hist-detail").innerHTML = `<div class="commit-meta"><div class="commit-top">${avatar({ id: who, name: who })}<div><h4>${esc(d.message)}</h4>` +
         `<div class="muted">${esc(d.author)} · ${esc(d.date)}</div></div></div>` +
         (boardGoal ? `<div class="rv-goal" style="margin-top:10px">${ico("board")}<div><b>协作留言目标</b><div>${esc(boardGoal)}</div></div></div>` : "") +
-        `<div class="commit-nums"><span class="sha">${d.sha.slice(0, 12)}</span><span>${d.files.length} 个文件</span><span class="plus">+${adds}</span><span class="minus">−${dels}</span></div></div>` + renderDiff(d.diff);
+        `<div class="commit-nums"><span class="sha">${d.sha.slice(0, 12)}</span><span>${d.fileCount} 个文件</span><span class="plus">+${d.added}</span><span class="minus">−${d.deleted}</span></div></div>` + renderDiff(d.diff, d.truncated);
     });
     list.append(row);
   }
@@ -1132,7 +1198,8 @@ async function pollRun() {
   const token = view.runPoll = Symbol();
   let r;
   try {
-    r = await api(`projects/${pid}/run?` + qs({ from: view.next, id: view.runId }));
+    r = await api(`projects/${pid}/run?` + qs({ from: view.next, id: view.runId, tail: 500,
+      problemsVersion: view.problemsVersion }));
   } catch {
     if (view === S.activity && token === view.runPoll) {
       $("#run-state").textContent = "运行状态暂不可用，正在重试";
@@ -1150,7 +1217,7 @@ async function pollRun() {
     view.runId = r.id; view.next = 0; con.replaceChildren(); delete con.dataset.ended;
     if (r.id) con.append(h("div", { className: "sys", textContent: `$ ${r.command}` }));
   }
-  if (r.from > view.next) con.append(h("div", { className: "sys", textContent: `— 较早的 ${r.from - view.next} 行已超出日志缓存 —` }));
+  if (r.from > view.next) con.append(h("div", { className: "sys", textContent: `— 已跳过较早的 ${r.from - view.next} 行，显示最近输出 —` }));
   const frag = document.createDocumentFragment();
   for (const ln of r.lines.slice(-5000)) frag.append(h("div", { className: ln.err ? "e" : "", textContent: ln.t || " " }));
   con.append(frag);
@@ -1159,7 +1226,8 @@ async function pollRun() {
   $("#btn-run").disabled = false;
   $("#btn-stop").disabled = !r.running;
   $("#btn-run span").textContent = r.running ? "重新运行" : "运行";
-  const errs = r.problems.filter((p) => p.severity === "error").length;
+  const problems = r.problems ?? view.runProblems ?? [];
+  const errs = problems.filter((p) => p.severity === "error").length;
   $("#cnt-run").textContent = r.running ? "运行中" : errs || "";
   $("#cnt-run").classList.toggle("err", !r.running && errs > 0);
   $("#cnt-run").classList.toggle("live", r.running);
@@ -1174,16 +1242,18 @@ async function pollRun() {
     const state = runState(r);
     const color = r.running ? "run" : r.stopped ? "stopped" : failed ? "fail" : "ok";
     $("#run-state").innerHTML = `<span class="state-pill ${color}">${state} · ${dur}s</span>`;
+    if (r.omittedProblems) $("#run-state").append(` · 已省略 ${r.omittedProblems} 条诊断输出`);
     if (!r.running && con.dataset.ended !== r.id) {
       con.dataset.ended = r.id;
       con.append(h("div", { className: "sys", textContent: `— ${state} —` }));
     }
   } else $("#run-state").textContent = "尚未运行";
   if (atBottom) con.scrollTop = con.scrollHeight;
-  if (view.problemRun !== r.id || JSON.stringify(r.problems) !== JSON.stringify(view.runProblems)) {
+  if (view.problemRun !== r.id || view.problemsVersion !== r.problemsVersion) {
     view.problemRun = r.id;
-    view.runProblems = r.problems;
-    renderProblemList($("#run-problems"), r.problems, true);
+    view.problemsVersion = r.problemsVersion;
+    view.runProblems = problems;
+    renderProblemList($("#run-problems"), problems, true);
     renderChecks();
   }
 }
@@ -1219,9 +1289,10 @@ async function pollProblems() {
   if (!S.proj || view.watchPoll || pendingWatch.has(pid)) return;
   const token = view.watchPoll = Symbol();
   try {
-    const live = await api(`projects/${pid}/problems`);
+    const live = await api(`projects/${pid}/problems?` + qs({ id: view.live?.id, version: view.live?.version }));
     if (view !== S.activity || pid !== S.pid || view.watchPoll !== token) return;
-    const changed = !view.live || live.version !== view.live.version || live.state !== view.live.state || view.watchError;
+    if (!live.problems) live.problems = view.live?.problems || [];
+    const changed = !view.live || live.id !== view.live.id || live.version !== view.live.version || live.state !== view.live.state || view.watchError;
     view.live = live; view.watchError = false;
     $("#watch-toggle").checked = live.state !== "off";
     if (changed) renderChecks();
@@ -1242,6 +1313,7 @@ function renderChecks() {
   else if (state === "watching") status = `实时检查中 · 最近 ${new Date(live.checkedAt * 1000).toLocaleTimeString()}`;
   else if (state === "starting" || state === "checking") status = "正在检查文件…";
   else if (state?.startsWith("error:")) status = "实时检查失败：" + state.slice(6);
+  if (live?.skipped) status += ` · 已跳过 ${live.skipped} 个文件`;
   $("#check-state").textContent = status;
   $("#full-state").textContent = full?.busy ? "正在完整检查…" : full?.error || (result ?
     [`内置检查 ${result.files} 个文件`, result.commandRan ? "已执行项目检查命令" : "", result.note, `${result.seconds}s`].filter(Boolean).join(" · ") : "");
@@ -1272,21 +1344,34 @@ function renderProblemList(el, probs, compact) {
   if (!probs.length) {
     const live = S.activity.live, full = fullChecks.get(S.pid);
     const checked = !full?.busy && !full?.error && !S.activity.watchError &&
-      ((live?.state === "watching" && live.files > 0) || (full?.result?.ok === true && (live?.state === "off" || full.result.commandRan)));
+      ((live?.state === "watching" && live.files > 0 && !live.skipped) || (full?.result?.ok === true && (live?.state === "off" || full.result.commandRan)));
     const hint = checked ? "" : full?.busy || ["starting", "checking"].includes(live?.state) ? "检查中…" :
       S.activity.watchError || full?.error || live?.state?.startsWith("error:") ? "检查结果暂不可用" :
+      live?.state === "watching" && live.skipped ? "部分文件已跳过，可运行项目检查命令。" :
       live?.state === "watching" && !live.files ? "当前没有已通过内置检查的文件，可配置项目检查命令。" :
       full?.result?.ok === null ? "尚无检查结论" : "打开「实时检查」或点「完整检查」";
     el.innerHTML = compact ? "" : `<div class="ok-msg">${checked ? ico("check") + "<b>没有发现问题</b>" : ""}<span class="hint">${hint}</span></div>`;
     return;
   }
   el.innerHTML = "";
-  for (const p of probs) {
-    const row = h("div", { className: "prob " + p.severity },
-      `<span class="sev ${p.severity}">${p.severity === "error" ? "✗" : "!"}</span><span class="loc">${esc(p.file || "(项目)")}${p.line ? ":" + p.line : ""}</span><span>${esc(p.message)}</span><span class="src">${esc(p.source)}</span>`);
-    if (p.file) row.onclick = () => { switchTab("source"); if (S.fileRef) { S.fileRef = ""; $("#src-ref").value = ""; loadFiles(); } openFile(p.file, p.line); };
-    el.append(row);
+  let rendered = 0;
+  function appendPage() {
+    const frag = document.createDocumentFragment(), end = Math.min(rendered + 200, probs.length);
+    for (; rendered < end; rendered++) {
+      const p = probs[rendered];
+      const row = h("div", { className: "prob " + p.severity },
+        `<span class="sev ${p.severity}">${p.severity === "error" ? "✗" : "!"}</span><span class="loc">${esc(p.file || "(项目)")}${p.line ? ":" + p.line : ""}</span><span>${esc(p.message)}</span><span class="src">${esc(p.source)}</span>`);
+      if (p.file) row.onclick = () => { switchTab("source"); if (S.fileRef) { S.fileRef = ""; $("#src-ref").value = ""; loadFiles(); } openFile(p.file, p.line); };
+      frag.append(row);
+    }
+    if (rendered < probs.length) {
+      const more = h("button", { type: "button", className: "ghost small", textContent: `显示更多（剩余 ${probs.length - rendered} 条）` });
+      more.onclick = () => { more.remove(); appendPage(); };
+      frag.append(more);
+    }
+    el.append(frag);
   }
+  appendPage();
 }
 
 /* ------------------------------------------------------------ dialogs */
@@ -1404,11 +1489,19 @@ function agentHelp() {
   const cli = S.cfg.installed ? ".\\hub.cmd" : "python hub.py";
   const snippet = `cd -LiteralPath '${S.cfg.cliDirectory.replaceAll("'", "''")}'
 ${cli} find "关键词" --json
-${cli} status '${pid.replaceAll("'", "''")}'
+$agentBranch = 'agent/feature-x'
+# 开始编辑前，记下目标分支（新分支则取建分支基准）的完整 SHA
+$start = ${cli} status '${pid.replaceAll("'", "''")}' --change-limit 0 --json | ConvertFrom-Json
+$target = $start.branches | Where-Object { $_.ref -ceq "refs/heads/$agentBranch" }
+$baseSha = if ($target) { $target.fullSha } else { $start.headSha }
+$baseline = @()
+if ($baseSha) { $baseline = @('--expect-head', $baseSha) }
 
-# 1. 提交到指定分支（不切换当前工作区；自动记录改动目标到项目留言板）
-$commit = ${cli} commit '${pid.replaceAll("'", "''")}' -b agent/feature-x -m "feat: 说明" --goal "本次改动目标" [文件...] --json | ConvertFrom-Json
-if (!$commit.sha) { throw "请先核对提交回执" }
+# 1. 提交到指定分支。为本次任务保存编号；断线后使用原编号和原参数重试。
+$requestId = [guid]::NewGuid().ToString('N')
+$commit = ${cli} commit '${pid.replaceAll("'", "''")}' -b $agentBranch -m "feat: 说明" --goal "本次改动目标" @baseline --request-id $requestId --if-changed [文件...] --json | ConvertFrom-Json
+if ($commit.status -eq 'no_changes') { $commit.message; return }
+if (!$commit.sha) { $commit | ConvertTo-Json -Depth 8; throw "请先核对提交回执" }
 
 # 2. 预演推送：一次返回 preflight 变更摘要、未提交提醒、GitHub 鉴权就绪状态与完整审核链接
 $plan = $commit.nextPreviewArguments
@@ -1462,7 +1555,15 @@ $$("[data-open]").forEach((b) => (b.onclick = guard(() => api(`projects/${S.pid}
 $("#btn-file-code").onclick = guard(() => api(`projects/${S.pid}/open`, { target: "vscode", file: S.openFile, line: S.openLine || 1 }));
 $("#btn-preview").onclick = guard(() => api(`projects/${S.pid}/preview`, {}));
 $("#btn-file-preview").onclick = guard(() => api(`projects/${S.pid}/preview`, { file: S.openFile }));
-$("#src-filter").oninput = renderTree;
+$("#src-filter").oninput = () => {
+  clearTimeout(fileFilterTimer);
+  fileRequest++;
+  $("#file-pages").hidden = true;
+  $("#tree").textContent = "正在筛选文件…";
+  fileFilterTimer = setTimeout(guard(() => loadFiles(0, true)), 160);
+};
+$("#file-prev").onclick = guard(() => loadFiles(Math.max(0, S.filePage.offset - FILE_PAGE_SIZE), true));
+$("#file-next").onclick = guard(() => loadFiles(S.filePage.nextOffset, true));
 $("#src-ref").onchange = guard(async (e) => {
   if (!canLeaveFile()) { e.target.value = S.fileRef; return; }
   S.fileRef = e.target.value; resetViewer(); S.files = []; renderTree(); await loadFiles();
@@ -1492,35 +1593,103 @@ $("#editor").onkeydown = (e) => {
 };
 $("#chg-all").onchange = (e) => {
   const changes = S.proj.gitInfo.changes;
-  S.unchecked = new Set(e.target.checked ? [] : changes.map((c) => c.path));
+  S.selectedChanges = new Set(e.target.checked ? changes.map((c) => c.path) : []);
   renderChanges();
 };
 $("#btn-refresh-chg").onclick = guard(refreshProject);
+$("#chg-prev").onclick = () => { changeOffset -= changePageSize; renderChanges(); $("#chg-list").scrollTop = 0; };
+$("#chg-next").onclick = () => { changeOffset += changePageSize; renderChanges(); $("#chg-list").scrollTop = 0; };
 $("#cm-branch").oninput = updateCommitHint;
+const pendingCommits = new Map(), sendingCommits = new Set();
+function pendingCommitState(pid) {
+  if (pendingCommits.has(pid)) return pendingCommits.get(pid);
+  try {
+    const saved = JSON.parse(sessionStorage.getItem("hub:commit:" + pid));
+    return saved?.requestId ? { body: saved } : saved;
+  } catch { return null; }
+}
+function pendingCommit(pid) { return pendingCommitState(pid)?.body; }
+function showCommitRetry(pid) {
+  const button = $("#retry-commit"), saved = pendingCommitState(pid);
+  $("#commit-form button[type=submit]").disabled = sendingCommits.has(pid);
+  button.hidden = !saved;
+  button.disabled = sendingCommits.has(pid);
+  button.title = saved ? `请求编号 ${saved.body.requestId}` : "";
+  $("#commit-review-reason").textContent = saved?.review || "";
+  $("#commit-review-reason").hidden = !saved?.review;
+  $("#finish-commit-review").hidden = !saved?.review;
+  $("#finish-commit-review").disabled = sendingCommits.has(pid);
+}
+function savePendingCommit(pid, body, review = null) {
+  const saved = body ? { body, review } : null;
+  pendingCommits.set(pid, saved);
+  try {
+    if (saved) sessionStorage.setItem("hub:commit:" + pid, JSON.stringify(saved));
+    else sessionStorage.removeItem("hub:commit:" + pid);
+  } catch { /* The current tab can still retry using its in-memory copy. */ }
+  if (pid === S.pid) showCommitRetry(pid);
+}
+async function sendCommit(pid, body, retry = false) {
+  if (!body || sendingCommits.has(pid)) return;
+  sendingCommits.add(pid);
+  savePendingCommit(pid, body, pendingCommitState(pid)?.review);
+  let r;
+  try {
+    r = await api(`projects/${pid}/commit`, body);
+    if (r.committed && (r.requestReceiptPending || r.board?.recorded === false)) {
+      const note = r.board?.recorded === false ? r.board.message : "请求回执尚待登记。";
+      savePendingCommit(pid, body, `已确认提交 ${r.sha}。${note} 可用原编号复核。`);
+    } else {
+      savePendingCommit(pid, null);
+    }
+  } catch (e) {
+    if (e.receipt?.requiresReview) {
+      const { hint, candidateSha, actualHead } = e.receipt;
+      const review = [e.message, hint, candidateSha && `原候选 ${candidateSha}`, actualHead && `当前分支 ${actualHead}`];
+      savePendingCommit(pid, body, review.filter(Boolean).join(" "));
+    } else if (e.receipt && e.receipt.code !== "commit_outcome_unknown" && !e.receipt.retryWithSameRequestId) {
+      savePendingCommit(pid, null);
+    }
+    throw e;
+  } finally {
+    sendingCommits.delete(pid);
+    if (pid === S.pid) showCommitRetry(pid);
+  }
+  if (pid !== S.pid) return;
+  if (r.status === "no_changes") { toast(r.message); await refreshProject(); return; }
+  toast(`${r.replayed || r.recovered ? "已核实提交" : "已提交到"} ${r.branch} · ${r.sha.slice(0, 8)}`);
+  if (r.board?.recorded === false) toast(r.board.message, true);
+  refreshBoardSummary(pid);
+  if (!retry) {
+    $("#cm-msg").value = ""; if ($("#cm-goal")) $("#cm-goal").value = ""; S.selectedChanges = null;
+  }
+  await refreshProject(); $("#chg-diff").innerHTML = "";
+}
+$("#retry-commit").onclick = guard(() => sendCommit(S.pid, pendingCommit(S.pid), true));
+$("#finish-commit-review").onclick = () => {
+  if (pendingCommitState(S.pid)?.review && !sendingCommits.has(S.pid)) {
+    savePendingCommit(S.pid, null);
+    toast("已结束此页重试，仓库保留原请求记录。");
+  }
+};
 $("#commit-form").onsubmit = guard(async (e) => {
   e.preventDefault();
-  const all = $$("#chg-list input[type=checkbox]");
-  const selected = new Set(all.filter((c) => c.checked).map((c) => c.dataset.path));
-  const files = S.proj.gitInfo.changes.filter((c) => selected.has(c.path))
+  if (pendingCommit(S.pid)) return toast("请先用原编号核对上次提交。", true);
+  const files = S.proj.gitInfo.changes.filter(isChangeSelected)
     .flatMap((c) => c.index === "R" && c.orig ? [c.orig, c.path] : [c.path]);
   if (!files.length) return toast("没有勾选文件", true);
   const pid = S.pid;
-  const submit = $("#commit-form button[type=submit]");
-  if (submit.disabled) return;
-  submit.disabled = true;
-  let r;
   const goal = $("#cm-goal")?.value.trim() || undefined;
-  try { r = await api(`projects/${pid}/commit`, { branch: $("#cm-branch").value.trim(), message: $("#cm-msg").value, files, goal }); }
-  finally { submit.disabled = false; }
-  if (pid !== S.pid) return;
-  toast(`已提交到 ${r.branch}${r.created ? "（新分支）" : ""} · ${r.sha.slice(0, 8)}`);
-  if (r.board?.recorded === false) toast(r.board.message, true);
-  refreshBoardSummary(pid);
-  $("#cm-msg").value = ""; if ($("#cm-goal")) $("#cm-goal").value = ""; S.unchecked.clear();
-  await refreshProject(); $("#chg-diff").innerHTML = "";
+  const gi = S.proj.gitInfo;
+  const branch = $("#cm-branch").value.trim() || (gi.branch === "(detached)" ? "" : gi.branch);
+  const target = gi.branches.find((item) => item.ref === "refs/heads/" + branch);
+  await sendCommit(pid, { branch, message: $("#cm-msg").value, files, goal, requestId: crypto.randomUUID(),
+    expectedHead: target?.fullSha || gi.headSha || undefined, ifChanged: true });
 });
 $("#btn-git-init").onclick = guard(async () => { await api(`projects/${S.pid}/git-init`, {}); await refreshProject(); toast("已初始化 git 仓库"); });
 $("#hist-ref").onchange = () => loadHistory();
+$("#hist-prev").onclick = () => loadHistory(null, historyPage.offset - historyPageSize, historyPage.revision);
+$("#hist-next").onclick = () => loadHistory(null, historyPage.offset + historyPageSize, historyPage.revision);
 $("#run-cmd").oninput = (e) => (e.target.dataset.touched = "1");
 $("#run-cmd").onkeydown = (e) => { if (e.key === "Enter") changeRun("run"); };
 $("#btn-run").onclick = () => changeRun("run");

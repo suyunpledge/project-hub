@@ -56,12 +56,21 @@ TOOLS = [
           {"group": S}, read_only=True),
     _tool("hub_info", "项目详情", "项目配置、类型、标签、远端地址、README 开头和最近提交。",
           {"project": PROJECT}, ["project"], read_only=True),
-    _tool("hub_status", "Git 状态", "当前分支、分支列表和未提交改动。", {"project": PROJECT}, ["project"], read_only=True),
+    _tool("hub_status", "Git 状态", "当前分支、分支列表和未提交改动。大型项目用 changeLimit 分页，用 nextChangeOffset 继续；changeLimit=0 仅返回计数及分支信息。",
+          {"project": PROJECT, "changeLimit": {"type": "integer", "minimum": 0},
+           "changeOffset": {"type": "integer", "minimum": 0}}, ["project"], read_only=True),
     _tool("hub_commit", "提交到分支",
           "把工作区文件提交到指定分支。分支不是当前分支时不会切换工作区；分支不存在会从 HEAD 新建。"
           "用 goal 留言说明目标，Hub 自动记录实际改动文件。提交后用 board.openArguments 打开 hub_board。"
-          "将 nextPreviewArguments 原样传给 hub_push 可预演此提交，亦可显式补充 remote 和 to。",
-          {"project": PROJECT, "message": S, "branch": S, "files": ARR, "base": S, "goal": S, "author": {**S, "description": "Name <email>"}},
+          "列出自己的文件并传入开始编辑时的 expectedHead，可接纳不重叠的并发提交。"
+          "网络盘提交请预先分配 requestId，断线后使用相同编号和原参数重试。"
+          "requiresReview=true 时请暂停自动重试，核对回执中的分支、候选提交或锁路径。"
+          "若已返回提交 SHA 而留言或终态回执待补，可用原 requestId 核实。"
+          "ifChanged=true 时没有改动会返回 no_changes。只有 committed=true 时才用 nextPreviewArguments 预演。",
+          {"project": PROJECT, "message": S, "branch": S, "files": ARR, "base": S, "goal": S,
+           "expectedHead": {**S, "description": "目标分支或新分支基准的完整提交 SHA"},
+           "requestId": {**S, "description": "同一任务固定的请求编号，可用 UUID；重试时保持不变"},
+           "ifChanged": {"type": "boolean"}, "author": {**S, "description": "Name <email>"}},
           ["project", "message"]),
     _tool("hub_board", "打开项目留言板", "返回本机文件路径和最近 20 条留言。", {"project": PROJECT}, ["project"], read_only=True),
     _tool("hub_board_record", "补记提交留言", "提交成功但未能保存留言时使用，同一 SHA 仅记一次。",
@@ -127,11 +136,16 @@ def _call(name: str, a: dict, *, cancelled=None):
                 "readme": core.readme_head(p["path"]),
                 "recent": [c["subject"] for c in core.git_log(p["path"], n=5)] if isgit else []}
     if name == "hub_status":
-        return core.git_info(core.find_project(a["project"])["path"])
+        return core.git_info(core.find_project(a["project"])["path"], change_limit=a.get("changeLimit"),
+                             change_offset=a.get("changeOffset", 0))
     if name == "hub_commit":
         p = core.find_project(a["project"])
-        return board.commit(p, a.get("branch", ""), a["message"], a.get("files") or None,
-                            a.get("base"), a.get("author"), goal=a.get("goal"))
+        if "expectedHead" in a and a["expectedHead"] is None:
+            raise core.HubError("expectedHead 需要完整提交 SHA。", code="invalid_expected_head")
+        return board.commit(p, a.get("branch", ""), a["message"], a.get("files"),
+                            a.get("base"), a.get("author"), goal=a.get("goal"),
+                            expected_head=a.get("expectedHead"), if_changed=a.get("ifChanged", False),
+                            request_id=a.get("requestId"))
     if name == "hub_board":
         return board.read(core.find_project(a["project"]))
     if name == "hub_board_record":
@@ -230,7 +244,7 @@ def handle(msg: dict, session=None, *, cancelled=None) -> dict | None:
                         session.watch(result["project"], result["previewId"])
                     elif result.get("previewId"):
                         session.unwatch(result["project"], result["previewId"])
-                if session and name == "hub_commit":
+                if session and name == "hub_commit" and result.get("committed"):
                     session.notify("notice", {"type": "open_project_board", "sha": result["sha"], **result["board"]})
                 return _ok(mid, _result(result))
             except core.HubError as e:
