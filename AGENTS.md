@@ -70,7 +70,7 @@ python hub.py commit <项目> -b <分支> -m "说明" [文件 ...]
 - 和目标分支相比没有变化时会拒绝（退出码 2）。
 - 对可能重复的提交使用 `--if-changed`（MCP 为 `ifChanged: true`）。选定范围没有改动时，回执为 `status=no_changes`、`committed=false`，退出码 0。只有 `committed=true` 才有新提交、留言和可用的提交 SHA。
 - 多个 Agent 协作时，请在开始编辑时读取 `hub status <项目> --json` 或 `hub_status`，取目标分支的 `branches[].fullSha`，当前分支也可用 `headSha`。提交时列出文件并传 `--expect-head <完整 SHA>`（MCP 为 `expectedHead`）。新分支用建分支基准的完整 SHA。
-- 基线之后的快进只涉及其他文件时，Hub 会接在最新提交之后。若选定路径也已变化，回执给出 `code=commit_conflict`、`conflictingFiles` 及前后 SHA。先核对这些文件再提交。整工作区提交或历史改写都需要重新核对基线。
+- 基线之后的快进只涉及其他文件时，Hub 会接在最新提交之后。若选定路径也已变化，回执给出 `code=commit_conflict`、`conflictingFiles`、行级 `locations`、`conflictingCommits`（对方提交及留言目标）及前后 SHA。先核对这些文件再提交。含未解决冲突标记的文件以 `conflict_markers` 拒收。整工作区提交或历史改写都需要重新核对基线。
 - 多个工作树和 Hub 进程对同一 Git 仓库的提交会排队。独立仓库可以同时执行。
 - 排队期间源工作树被切换时，Hub 会返回 `commit_checkout_changed` 和前后的检出信息，请重新检查文件。工作树中的未提交编辑由同目录下的进程共享；两个 Agent 同时编辑同一文件时，使用各自的 Git worktree 可以保留两份编辑内容。
 - `--author "Name <email>"` 可标注作者。
@@ -100,7 +100,7 @@ python hub.py commit id:my-project -b agent/report -m "更新报表" --request-i
 
 用 `hub commit ... --goal "希望达成的目标"` 或 MCP `hub_commit` 的 `goal` 写明目标；省略时采用提交说明。
 Hub 在提交成功后从 Git 提交对象读取实际改动的路径（含删除），把目标、分支和 SHA 写入本项目的本地留言板。
-每个项目的 `留言板.jsonl` 保存在本机 Hub 数据目录中。提交回执中的 `board.path` 是文件的绝对路径。
+每个项目的 `留言板.jsonl` 保存在本机 Hub 数据目录中。提交回执中的 `board.path` 是文件的绝对路径。`hub status` 与 `hub info`（MCP 同名工具）自动附 `recentBoard` 最近 5 条留言；同一仓库多个 worktree 的留言合并可见。
 收到 `open_project_board` 时，将事件的 `openArguments` 传给 `hub_board`。也可执行
 `hub board <项目> --json` 核对最近 20 条留言。完整记录可直接用 UTF-8 打开。
 若回执带 `board.recorded=false`，提交已经成功。修复留言板写入问题后，把 `board.retryArguments` 交给
@@ -151,7 +151,7 @@ Agent 可用 `python hub.py push-review <项目> --preview-id <编号> --json` �
 多地址推送中断时，审核页和 `push-review` 的 `delivery.destinations` 保留各地址最近的执行或核对结果。
 退回只读取本地记录。若 B 是否收到仍为 `unknown`，恢复访问后用原编号核实；若已确认部分送达，
 重新预演并检查新编号列出的待推地址。被替代的旧编号仍能查到当时的结果。
-正式推送时传回 `previewId`，可以确保多个 Agent 使用各自核对过的结果。每个项目保留最近一次成功预演，完成推送后消费该编号。
+正式推送时传回 `previewId`，可以确保多个 Agent 使用各自核对过的结果。每个项目按分支各保留一份预演，完成推送后消费该编号；不同分支的预演互不替代。
 同一项目的预演和正式推送按顺序执行。项目有待推送的预演时，必须传入自己收到的编号。
 省略编号会得到 `preview_id_required`。项目空闲且没有待执行预演时，仍可直接推送。
 遇到 `push_busy`，请等当前操作结束后用原参数重试。
@@ -164,7 +164,7 @@ Agent 退出后，仍在执行写入的本地 Git 进程继续持有项目锁，
 - 无法读取目标时返回 `push_outcome_unknown`，恢复读取权限或连接后可用原编号重试。
 - 仅部分地址达到目标时返回 `push_partially_applied`。逐个查看 `destinations` 中的 `url`、`status` 和失败原因 `error`。用原编号核对时，`remoteTips` 与 `pushUrls` 一一对应。出现其他提交时返回 `preview_stale`。
 
-如果另一个 Agent 已经完成新预演，确认或退回旧编号都会返回 `preview_stale`、`reason=superseded` 和旧回执。
+如果同一分支已有新预演，确认或退回旧编号都会返回 `preview_stale`、`reason=superseded` 和旧回执；其他分支的新预演不影响本编号。
 旧回执中的 `supersededBy` 是直接替代它的编号，新预演和最终回执中的 `replacesPreviewId` 指向上一份预演。
 连续重新预演时，按这两个字段逐份核对。已替代回执的 `destinations[].action` 保留该编号原来的计划，
 执行或核对过的结果见 `delivery`。历史记录缺少地址计划时，审核页只列出已保存的信息。
