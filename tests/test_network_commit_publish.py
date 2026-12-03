@@ -106,6 +106,23 @@ class NetworkCommitPublishTests(unittest.TestCase):
         self.assertEqual([recovered["sha"]], written)
         self.assertEqual(self.git("rev-parse", "HEAD"), self.base)
 
+    def test_checked_out_receipt_reports_a_stale_ref_without_a_prepared_candidate(self):
+        prepared = []
+        sha = core.commit_to_branch(self.repo, "main", "agent", allow_empty=True, before_publish=prepared.append)["sha"]
+        self.assertNotIn("candidateSha", prepared[0])
+        ref = "refs/heads/main"
+        self.git("update-ref", "-m", "rollback", ref, self.base, sha)
+        peer = self.git("commit-tree", self.base + "^{tree}", "-p", self.base, "-m", "peer")
+        self.git("update-ref", "-m", "advance", ref, peer, self.base)
+        with patch.object(core, "_commit_ref", return_value=self.base), self.assertRaises(core.HubError) as stale:
+            core.reconcile_commit(self.repo, prepared[0])
+        self.assertEqual(stale.exception.details["reason"], "reflog_not_current")
+        self.assertEqual(stale.exception.details["visibleReflogHead"], peer)
+        self.assertEqual(stale.exception.details["candidateSha"], sha)
+        self.assertTrue(stale.exception.details["retryable"])
+        self.assertEqual(core.reconcile_commit(self.repo, prepared[0])["sha"], sha)
+        self.assertEqual(self.git("rev-parse", ref), peer)
+
     def test_unreadable_source_or_target_never_becomes_delete_or_new_branch(self):
         tracked = Path(self.repo) / "work.txt"
         tracked.write_bytes(b"keep")

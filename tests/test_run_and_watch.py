@@ -1,10 +1,12 @@
 import socket
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.request import urlopen
 
 from hub import core, server
@@ -59,6 +61,88 @@ class RunAndWatchTests(unittest.TestCase):
                 self.assertEqual(final["problems"], [])
             finally:
                 server._stop_all("sample")
+
+    def test_queued_start_cannot_spawn_after_removal_even_through_an_alias(self):
+        remove_entered = threading.Event()
+        allow_remove = threading.Event()
+        lookup_entered = threading.Event()
+        removed = threading.Event()
+
+        def lookup(ref):
+            if ref == "id:sample":
+                lookup_entered.set()
+            if removed.is_set():
+                raise core.HubError("项目已移除")
+            return self.project
+
+        def remove(pid):
+            remove_entered.set()
+            if not allow_remove.wait(8):
+                raise AssertionError("removal was not released")
+            removed.set()
+
+        with patch.object(server, "RUNS", {}), patch.object(server, "WATCHERS", {}), \
+                patch.object(server, "_project", side_effect=lookup), patch.object(core, "remove_project", side_effect=remove), \
+                patch.object(core, "Run") as launch, ThreadPoolExecutor(max_workers=2) as pool:
+            removing = pool.submit(server.api_post, "/api/projects/sample/remove", {})
+            try:
+                self.assertTrue(remove_entered.wait(5))
+                starting = pool.submit(server.api_post, "/api/projects/id:sample/run", {})
+                self.assertTrue(lookup_entered.wait(5))
+            finally:
+                allow_remove.set()
+            self.assertEqual(removing.result(5), {"ok": True})
+            with self.assertRaisesRegex(core.HubError, "项目已移除"):
+                starting.result(5)
+            launch.assert_not_called()
+            self.assertFalse(server.RUNS)
+
+    def test_slow_stop_leaves_other_projects_free_to_start(self):
+        entered, release = threading.Event(), threading.Event()
+        old = Mock(id="old")
+        def slow_stop():
+            entered.set()
+            if not release.wait(8):
+                raise AssertionError("stop was not released")
+        old.stop.side_effect = slow_stop
+        with patch.object(server, "RUNS", {"slow": old}), \
+                patch.object(server, "_project", side_effect=lambda pid: {**self.project, "id": pid}), \
+                patch.object(core, "Run", return_value=Mock(id="new")), ThreadPoolExecutor(max_workers=2) as pool:
+            stopping = pool.submit(server.api_post, "/api/projects/slow/stop", {"id": "old"})
+            try:
+                self.assertTrue(entered.wait(5))
+                starting = pool.submit(server.api_post, "/api/projects/other/run", {})
+                self.assertEqual(starting.result(4), {"id": "new"})
+            finally:
+                release.set()
+            self.assertEqual(stopping.result(5), {"ok": True})
+
+    def test_shutdown_drains_admitted_starts_and_rejects_late_ones(self):
+        entered, allow = threading.Event(), threading.Event()
+        run = Mock(id="new")
+        def launch(proj, cmd):
+            entered.set()
+            if not allow.wait(8):
+                raise AssertionError("launch was not released")
+            return run
+        with patch.object(server, "RUNS", {}), patch.object(server, "WATCHERS", {}), \
+                patch.object(server, "_runtime_phase", "open"), patch.object(server, "_project", return_value=self.project), \
+                patch.object(core, "Run", side_effect=launch), ThreadPoolExecutor(max_workers=2) as pool:
+            starting = pool.submit(server.api_post, "/api/projects/sample/run", {})
+            try:
+                self.assertTrue(entered.wait(5))
+                closing = pool.submit(server.shutdown)
+                with server._runtime_condition:
+                    self.assertTrue(server._runtime_condition.wait_for(lambda: server._runtime_phase == "closing", 5))
+                with self.assertRaises(core.HubError) as error:
+                    server.api_post("/api/projects/sample/watch", {})
+                self.assertEqual(error.exception.details["code"], "server_stopping")
+            finally:
+                allow.set()
+            self.assertEqual(starting.result(5), {"id": "new"})
+            closing.result(5)
+            run.stop.assert_called_once()
+            self.assertFalse(server.RUNS)
 
     def test_log_rollover_preserves_cursor_errors_and_last_line(self):
         self.script("print('some folder/tool.py:7:2: error: early')\n"

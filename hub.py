@@ -337,10 +337,20 @@ def main(argv: list[str] | None = None) -> int:
             p = core.find_project(a.project)
             r = board.commit(p, a.branch, a.message, a.files or None, a.base, a.author, a.allow_empty,
                              goal=a.goal, expected_head=a.expect_head, if_changed=a.if_changed, request_id=a.request_id)
-            label = (f"已提交到 {r['branch']}：{r['sha']}\n{r['board']['message']}\n{r['board']['path']}"
-                     if r["committed"] else r["message"])
-            if r.get("replayed") or r.get("recovered"):
-                label = "已核实原请求的提交回执。\n" + label
+            if r["committed"]:
+                action = "已提交到"
+                if r.get("replayed"):
+                    action = "已核实原提交"
+                elif r.get("originalCandidateSha"):
+                    action = "已将原改动补交到"
+                elif r.get("recovered"):
+                    action = "已核实提交"
+                label = f"{action} {r['branch']} · {r['sha']}"
+                if r.get("originalCandidateSha"):
+                    label += f"\n原候选 {r['originalCandidateSha']}"
+                label += f"\n{r['board']['message']}\n{r['board']['path']}"
+            else:
+                label = r["message"]
             if r.get("requestId"):
                 label += "\n请求编号：" + r["requestId"]
             out(r, j, label)

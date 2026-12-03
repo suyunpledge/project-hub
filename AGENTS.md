@@ -89,12 +89,17 @@ python hub.py commit id:my-project -b agent/report -m "更新报表" --request-i
 ```
 
 - `repository_unavailable` 表示本次调用未能访问原挂载或等待到仓锁。恢复同一共享后按原编号重试。`network_commit_busy` 时也应保留编号。
-- `commit_outcome_unknown`、`committed: null` 表示写入结果待核对。重连后，Hub 会检查原提交的证据。已准备好的非检出分支提交可在原分支条件仍匹配时发布原 SHA。目标被他人推进或回退时，检查回执中的分支和前后 SHA。检出分支的写入缺少可验证的引用日志时，保留工作树和 `git reflog`，人工核对后再决定下一笔操作。
+- `network_worker_failed` 表示提交工作进程在获准写入前退出，`workerExitCode` 是其退出码。若它在获准写入后退出，回执为 `commit_outcome_unknown`。两种情况都使用原编号和原参数重试。
+- `commit_outcome_unknown`、`committed: null` 表示写入结果待核对。重连后，Hub 优先查找原提交的发布证据。对明确列出文件的非检出分支请求，若引用日志能证明分支只向前推进，且中途无人改动所选路径，Hub 可将已冻结的改动补交到新的分支头。回执中的 `originalCandidateSha` 是首次候选，`sha` 是实际提交，重复查询可按 `sha` 对账。若他人改过所选路径、回退过分支或历史无法核实，请保留工作树和引用日志，按回执核查。
+- `reason=reflog_not_current` 表示共享盘上可见的分支指针与引用日志尚未一致。这次恢复已停写，待共享盘视图一致后用原编号和原参数重试。回执列出 `actualHead` 和 `visibleReflogHead`，便于核对两个读数。
+- `reason=unsafe_cifs_git_metadata` 表示 Linux CIFS 挂载可能在取得写锁后仍读到旧分支头。管理员应让直接写同一仓库的 Linux CIFS 客户端使用服务端文件锁、`cache=strict` 或 `cache=none`，关闭属性缓存（`actimeo=0`），并设置 `closetimeo=0` 或 `nolease`。从满足条件的路径打开**同一个共享仓库**，用原编号和原参数继续。回执中的挂载路径和缓存选项可用于核对。仅修改 Hub 的等待时间无法解决旧读数。
+- `reason=published_history_discontinuous` 表示回执指向的提交已不在目标分支，且引用日志中的前后 SHA 接不上。请保留该编号，对照 `candidateSha`、`actualHead` 和服务器上的日志与文件内容进行审核。Hub 会暂停推送交接，候选对象仍可按 SHA 查看。
 - 等待中的网络提交默认最多等待 300 秒，可通过 `PROJECT_HUB_NETWORK_COMMIT_TIMEOUT` 指定秒数。已开始更新真实索引或分支的 Git 可能在后台收尾，请用原编号核实后再推送。桌面端“用原编号重试上次提交”会使用首次点击时的参数。
 - 收到 `requiresReview: true` 时暂停自动重试，对照回执中的候选 SHA、当前分支和已选文件。桌面页保留这条提示。核对完可点“已核对，结束本次重试”清除该页的待办，仓库会保留请求记录。
 - 生成文件快照时，Hub 把私有 Git 索引放在本机临时目录，提交对象和目标分支保存在共享仓库。若断线时还未读到所选文件，恢复后先核对这些文件仍是本次任务的版本，再用原编号重试。若共享盘持续拒绝读写，回执中的 `detail` 和 `files`（如有）可用于核对存储故障。
-- 若 `reason=git_lock_exists`，按 `gitLockFile` 核对是否仍有其他客户端在写。已返回 `committed: true`、`sha`，同时有 `requestReceiptPending` 或 `board.pending`，表示提交已确认，剩余是回执或留言登记。可用原编号复核，也可用 `board.retryArguments` 按 SHA 补记留言。
-- 请求记录保存在共享仓库的 `refs/project-hub/commit-requests/`。它们随仓库供使用其他 Hub 数据目录的 Agent 核对。普通分支推送保持原流程；镜像备份应保留这些引用以及 Git 引用日志。Hub 的登记、留言和程序目录可放在本机磁盘。
+- 若 `reason=git_lock_exists`，回执给出 `gitLockFile`。锁的所有者标为 `unverified`，Hub 会保留该锁。仍有写入者时等它自行结束。若怀疑是遗留锁，由管理员协调所有客户端暂停新写入，同时核对各端的 Git 进程和共享服务器的打开句柄。确认原写入者已退出后，在仍暂停写入时将回执指明的单个锁文件移到仓库外留存，再恢复写入，用原编号和原参数重试。锁文件的时间或单台客户端的进程列表都不足以确认归属。
+- 首次登记被锁挡住时，`snapshotRetained: true` 表示备用引用已保留原候选。其他写入者若完成了同一编号，以主回执为准。若旧版本未留下候选或快照，请先用原任务的文件内容或哈希核对工作区，再重试。若回执已有 `committed: true` 和 `sha`，但带有 `requestReceiptPending` 或 `board.pending`，可用原编号复核，或用 `board.retryArguments` 按 SHA 补记留言。
+- 请求主记录、首次登记遇锁时保留的候选和补交前的原候选，分别位于共享仓库的 `refs/project-hub/commit-requests/`、`refs/project-hub/blocked-commit-requests/` 和 `refs/project-hub/commit-originals/`。镜像备份和恢复须同时保留这些引用及 Git 引用日志。若要清理已结束的编号，应将该编号的三处引用一并处理，清理后该编号也将失去幂等保证。Hub 的登记、留言和程序目录可放在本机磁盘。
 
 ### 项目留言板
 

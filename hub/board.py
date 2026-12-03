@@ -340,10 +340,15 @@ def _append_indexed(path, db, entry):
 def commit(project, branch, message, files=None, base=None, author=None, allow_empty=False, *,
            goal=None, expected_head=None, if_changed=False, request_id=None):
     from . import commit_request
-    network = bool(project.get("networkWorktree")) or core.is_network_worktree(project["path"])
-    if network and not project.get("networkWorktree"):
-        core.remember_network_worktree(project)
-        project = {**project, "networkWorktree": True}
+    network = bool(project.get("networkWorktree") or project.get("networkGitStorage"))
+    if not network:
+        from .network_commit import local_git_network_layout
+        layout = ({"networkWorktree": True} if core.is_network_worktree(project["path"])
+                  else local_git_network_layout(project["path"]))
+        if layout:
+            core.remember_network_worktree(project, layout)
+            project = {**project, **layout}
+            network = True
     if network and request_id is None:
         request_id = uuid.uuid4().hex
     if request_id is not None:
@@ -424,7 +429,7 @@ def _commit(project, branch, message, files=None, base=None, author=None, allow_
         if (result.get("replayed") or result.get("recovered")) and find_entry(project, result["sha"]) is not None:
             note = {"path": str(path), "recorded": True}
         else:
-            core._begin_repository_mutation()
+            core._begin_repository_mutation(git_metadata=False)
             note = record(project, result["sha"], goal, branch=result["branch"])
         note["message"] = "已记录提交目标和改动范围，请打开项目留言板查看。"
     except (OSError, ValueError, sqlite3.Error, core.HubError) as exc:

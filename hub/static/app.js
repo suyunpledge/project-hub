@@ -1615,13 +1615,14 @@ function showCommitRetry(pid) {
   button.hidden = !saved;
   button.disabled = sendingCommits.has(pid);
   button.title = saved ? `请求编号 ${saved.body.requestId}` : "";
-  $("#commit-review-reason").textContent = saved?.review || "";
-  $("#commit-review-reason").hidden = !saved?.review;
+  const feedback = saved?.review || saved?.notice;
+  $("#commit-review-reason").textContent = feedback || "";
+  $("#commit-review-reason").hidden = !feedback;
   $("#finish-commit-review").hidden = !saved?.review;
   $("#finish-commit-review").disabled = sendingCommits.has(pid);
 }
-function savePendingCommit(pid, body, review = null) {
-  const saved = body ? { body, review } : null;
+function savePendingCommit(pid, body, { review, notice } = {}) {
+  const saved = body ? { body, review, notice } : null;
   pendingCommits.set(pid, saved);
   try {
     if (saved) sessionStorage.setItem("hub:commit:" + pid, JSON.stringify(saved));
@@ -1632,21 +1633,27 @@ function savePendingCommit(pid, body, review = null) {
 async function sendCommit(pid, body, retry = false) {
   if (!body || sendingCommits.has(pid)) return;
   sendingCommits.add(pid);
-  savePendingCommit(pid, body, pendingCommitState(pid)?.review);
+  savePendingCommit(pid, body, pendingCommitState(pid) || {});
   let r;
   try {
     r = await api(`projects/${pid}/commit`, body);
     if (r.committed && (r.requestReceiptPending || r.board?.recorded === false)) {
       const note = r.board?.recorded === false ? r.board.message : "请求回执尚待登记。";
-      savePendingCommit(pid, body, `已确认提交 ${r.sha}。${note} 可用原编号复核。`);
+      savePendingCommit(pid, body, { review: `已确认提交 ${r.sha}。${note} 可用原编号复核。` });
     } else {
       savePendingCommit(pid, null);
     }
   } catch (e) {
     if (e.receipt?.requiresReview) {
       const { hint, candidateSha, actualHead } = e.receipt;
-      const review = [e.message, hint, candidateSha && `原候选 ${candidateSha}`, actualHead && `当前分支 ${actualHead}`];
-      savePendingCommit(pid, body, review.filter(Boolean).join(" "));
+      const review = [e.message, hint && !e.message.includes(hint) && hint,
+        candidateSha && `原候选 ${candidateSha}`, actualHead && `当前分支 ${actualHead}`];
+      savePendingCommit(pid, body, { review: review.filter(Boolean).join(" ") });
+    } else if (e.receipt?.reason === "reflog_not_current") {
+      const { actualHead, visibleReflogHead } = e.receipt;
+      savePendingCommit(pid, body, { notice: `${e.message} 当前分支 ${actualHead}，引用日志 ${visibleReflogHead}。` });
+    } else if (e.receipt?.reason === "target_advanced_again") {
+      savePendingCommit(pid, body, { notice: `${e.message} 当前分支 ${e.receipt.actualHead}。` });
     } else if (e.receipt && e.receipt.code !== "commit_outcome_unknown" && !e.receipt.retryWithSameRequestId) {
       savePendingCommit(pid, null);
     }
@@ -1657,7 +1664,9 @@ async function sendCommit(pid, body, retry = false) {
   }
   if (pid !== S.pid) return;
   if (r.status === "no_changes") { toast(r.message); await refreshProject(); return; }
-  toast(`${r.replayed || r.recovered ? "已核实提交" : "已提交到"} ${r.branch} · ${r.sha.slice(0, 8)}`);
+  let action = r.replayed || r.recovered ? "已核实提交" : "已提交到";
+  if (r.originalCandidateSha && !r.replayed) action = "已将原改动补交到";
+  toast(`${action} ${r.branch} · ${r.sha.slice(0, 8)}`);
   if (r.board?.recorded === false) toast(r.board.message, true);
   refreshBoardSummary(pid);
   if (!retry) {

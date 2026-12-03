@@ -126,10 +126,16 @@ def relocate(ref: str, new_path: str) -> dict:
         if other:
             raise core.HubError(f"该目录已登记为项目 {other['id']}", code="path_taken", project=other["id"])
         network = core.is_network_worktree(full, resolved=key)
+        from .network_commit import local_git_network_layout
+        metadata = {} if network else local_git_network_layout(full)
+        if (p.get("networkGitStorage") and not network and not metadata and
+                os.path.normcase(os.path.normpath(full)) == os.path.normcase(os.path.normpath(p["path"]))):
+            raise core.HubError("共享 Git 管理目录当前不可用，请先恢复原挂载。", code="repository_unavailable")
         if not network and p.get("networkWorktree") and (p.get("networkPath") == key or
                 os.path.normcase(os.path.normpath(full)) == os.path.normcase(os.path.normpath(p["path"]))):
             raise core.HubError("原网络挂载当前不可用。请恢复连接后再重新定位此目录。", code="repository_unavailable")
         p["path"] = full
+        p.pop("networkGitStorage", None)
         if network:
             git_root = core._network_git_root(full, key)
             if git_root:
@@ -142,6 +148,7 @@ def relocate(ref: str, new_path: str) -> dict:
             p.pop("networkWorktree", None)
             p.pop("networkPath", None)
             p.pop("networkGitRoot", None)
+            p.update(metadata)
         # a pending push preview was reviewed against the old folder
         reg.get("pushPreviews", {}).pop(p["id"], None)
         return p

@@ -72,6 +72,127 @@ class NetworkWriteLockTests(unittest.TestCase):
                     with push_lock.acquire(path, wait=False):
                         self.fail("denied open")
 
+    def test_cifs_commit_policy_checks_metadata_and_data_cache_separately(self):
+        root = "1 0 8:3 / / rw - ext4 /dev/sda1 rw"
+        template = "2 1 0:3 / /share rw - cifs //server/share rw,username=private,{}"
+        path = "/share/repo/.git"
+        for options in ("cache=strict,actimeo=0,closetimeo=1", "cache=none,actimeo=0,nohandlecache",
+                        "cache=strict,actimeo=1,closetimeo=0", "cache=strict,actimeo=0,acdirmax=2,nolease",
+                        "cache=loose,actimeo=0,nolease", "cache=none,actimeo=0,nolease,nobrl"):
+            with self.subTest(denied=options), self.assertRaises(network_commit.UnsafeCifsWrite) as blocked:
+                network_commit._check_cifs_mount(path, [root, template.format(options)])
+            details = blocked.exception.receipt("same-id", {"candidateSha": self.base}, False).details
+            self.assertEqual((details["committed"], details["requiresReview"], details["candidateSha"]),
+                             (None, True, self.base))
+            self.assertNotIn("private", str(details))
+        for options in ("cache=strict,actimeo=0,closetimeo=0", "cache=none,nolease,actimeo=0",
+                        "cache=strict,acregmax=0,acdirmax=0,nolease"):
+            with self.subTest(allowed=options):
+                network_commit._check_cifs_mount(path, [root, template.format(options)])
+        # A local Git metadata mount nested below the share has its own semantics.
+        network_commit._check_cifs_mount(path, [root, template.format("cache=strict"),
+                                                 "3 2 8:9 / /share/repo/.git rw - ext4 /dev/sdb1 rw"])
+
+    def test_unsafe_metadata_blocks_new_refs_but_allows_known_receipt_lookup(self):
+        metadata = self.root / "common-metadata"
+        (self.repo / ".git").rename(metadata)
+        (self.repo / ".git").write_text("gitdir: " + metadata.as_posix() + "\n", encoding="utf-8")
+        expected = core._path_key(metadata)
+        args = {**self.args, "branch": "topic"}
+
+        def refuse(path):
+            self.assertEqual(path, expected, "policy must use the resolved Git common directory")
+            raise network_commit.UnsafeCifsWrite("/team", {"actimeo": "0", "closetimeo": "1"})
+
+        def call(request):
+            payload = {"args": request, "data": str(core.DATA_DIR), "registry": str(core.REGISTRY_FILE)}
+            commands = io.TextIOWrapper(io.BytesIO((json.dumps(payload) + "\nG\n").encode()))
+            replies = io.StringIO()
+            with commands, patch.object(sys, "stdin", commands), patch.object(sys, "stdout", replies), \
+                    patch.object(core._git_extra, "admit_network_write", None, create=True), \
+                    patch.object(network_commit, "check_git_storage", side_effect=refuse):
+                network_commit._work()
+            return json.loads(replies.getvalue().splitlines()[-1])
+
+        for branch in ("main", "topic"):
+            with self.subTest(branch=branch):
+                response = call({**args, "branch": branch})
+                result = response["details"]
+                self.assertIn("code", result, response)
+                self.assertEqual((result["code"], result["reason"], result["committed"], result["requestId"]),
+                                 ("network_ref_cache_unsafe", "unsafe_cifs_git_metadata", False, args["request_id"]))
+                self.assertTrue(result["retryWithSameRequestId"])
+                self.assertTrue(result["requiresReview"])
+        self.assertEqual(self.git("rev-parse", "main"), self.base)
+        self.assertEqual(self.git("for-each-ref", "refs/project-hub", "refs/heads/topic"), "")
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), "")
+        # Resume the unchanged request on a safe metadata volume.
+        known = core.network_commit(args)
+        replay = call(args)["success"]
+        self.assertEqual(replay["sha"], known["sha"])
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(self.git("rev-list", "--count", "main..topic"), "1")
+        self.assertEqual([n["sha"] for n in board.read(self.project)["entries"]], [known["sha"]])
+
+    def test_local_linked_checkout_records_shared_git_directory_and_checks_it_on_retry(self):
+        work = self.root / "linked-local"
+        self.git("worktree", "add", "-qb", "local-branch", str(work))
+        shared = Path(core._path_key(self.repo / ".git"))
+        def on_share(value):
+            return Path(core._path_key(value)).is_relative_to(shared)
+        with patch.object(network_commit, "_network_path_checker", return_value=on_share):
+            project = core.add_project(str(work))
+            self.assertTrue(on_share(project["networkGitStorage"]))
+            self.assertEqual(project["networkGitRoot"], core._path_key(work))
+            with patch.object(core, "network_commit", return_value={"routed": True}) as worker:
+                self.assertTrue(board.commit(project, "local-branch", "test")["routed"])
+                args, = worker.call_args.args
+            self.assertTrue(args["request_id"])
+        # Same real files are reachable locally, as after an unmount revealing a
+        # fallback directory. The saved identity should still protect the branch.
+        with self.assertRaises(core.HubError) as offline:
+            core.network_commit(args)
+        self.assertEqual(offline.exception.details["code"], "repository_unavailable")
+        self.assertEqual(self.git("rev-parse", "local-branch"), self.base)
+
+    def test_module_worker_returns_typed_cifs_refusal_before_admission(self):
+        # Execute the actual -m entry point with the CIFS policy injected. Its
+        # package exception must survive the __main__ boundary as a JSON error.
+        script = """import runpy
+from unittest.mock import patch
+from hub import network_commit as net
+with patch.object(net, 'check_git_storage', side_effect=net.UnsafeCifsWrite('/team', {'closetimeo': '1'})):
+    runpy.run_module('hub.network_commit', run_name='__main__')
+"""
+        payload = {"args": self.args, "data": str(core.DATA_DIR), "registry": str(core.REGISTRY_FILE), "waitSeconds": 15}
+        with subprocess.Popen([sys.executable, "-c", script], cwd=core.ROOT, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=not core.WIN) as proc:
+            proc.stdin.write((json.dumps(payload) + "\n").encode())
+            proc.stdin.flush()
+            reply = json.loads(proc.stdout.readline())
+            self.assertEqual(proc.wait(timeout=5), 0)
+        self.assertEqual(reply["details"]["code"], "network_ref_cache_unsafe")
+        self.assertFalse(reply["details"]["committed"])
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.base)
+
+    def test_local_alias_to_network_project_routes_old_registration_to_worker(self):
+        alias = self.root / "old-alias"
+        try:
+            alias.symlink_to(self.repo, target_is_directory=True)
+        except OSError:
+            if os.name != "nt":
+                raise
+            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(self.repo)],
+                           capture_output=True, check=True)
+        legacy = {**self.project, "path": str(alias)}
+        with patch.object(network_commit, "_network_path_checker",
+                          return_value=lambda value: Path(value).is_relative_to(self.repo)), \
+                patch.object(core, "network_commit", return_value={"routed": True}) as worker:
+            self.assertTrue(board.commit(legacy, "main", "via alias")["routed"])
+        request, = worker.call_args.args
+        self.assertTrue(request["project"]["networkWorktree"])
+        self.assertEqual(request["project"]["networkPath"], os.path.normcase(str(self.repo)))
+
     def test_unmounted_share_and_missing_dotgit_cannot_write_into_another_repo(self):
         with self.assertRaises(core.HubError) as missing_mount:
             core.network_commit({**self.args, "project": {**self.project, "networkWorktree": True}})
@@ -334,6 +455,37 @@ class NetworkWriteLockTests(unittest.TestCase):
         self.assertEqual(self.git("for-each-ref", "refs/project-hub/commit-requests"), "")
         receipt = core.network_commit(self.args)
         self.assertEqual(receipt["sha"], self.git("rev-parse", "HEAD"))
+
+    def test_worker_exiting_without_receipt_reports_exit_code_and_preserves_request(self):
+        popen = subprocess.Popen
+        script = """import sys
+sys.stdin.buffer.readline()
+if sys.argv[1] == 'admitted':
+    print('{"admit":true}', flush=True)
+    assert sys.stdin.buffer.readline() == b'G\\n'
+print('private worker diagnostic', file=sys.stderr)
+sys.exit(int(sys.argv[2]))
+"""
+        for admitted, code in ((False, 37), (False, 0), (True, 38)):
+            with self.subTest(admitted=admitted, exit_code=code):
+                def launch(argv, **options):
+                    self.assertEqual(argv[1:], ["-m", "hub.network_commit"])
+                    phase = "admitted" if admitted else "preparing"
+                    return popen([argv[0], "-c", script, phase, str(code)], **options)
+
+                with patch.object(subprocess, "Popen", side_effect=launch), self.assertRaises(core.HubError) as fault:
+                    core.network_commit(self.args)
+                details = fault.exception.details
+                self.assertEqual(details["code"], "commit_outcome_unknown" if admitted else "network_worker_failed")
+                self.assertIs(details["committed"], None if admitted else False)
+                self.assertEqual(details["workerExitCode"], code)
+                self.assertEqual(details["requestId"], self.args["request_id"])
+                self.assertTrue(details["retryWithSameRequestId"])
+                self.assertNotIn("private worker diagnostic", str(fault.exception) + str(details))
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.base)
+        success = core.network_commit(self.args)
+        self.assertEqual(core.network_commit(self.args)["sha"], success["sha"])
+        self.assertEqual(self.git("rev-list", "--count", self.base + "..HEAD"), "1")
 
     def test_admitted_writer_survives_timeout_and_original_id_recovers_once(self):
         release = self.root / "reconnect"

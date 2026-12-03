@@ -9,21 +9,52 @@ import subprocess
 import sys
 import threading
 import traceback
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from . import board, core, github, manage, push_review, search
+from . import board, core, git_requests, github, manage, push_review, search
 
 STATIC = os.path.join(os.path.dirname(__file__), "static")
 RUNS: dict[str, core.Run] = {}          # project id -> latest run
 WATCHERS: dict[str, core.Watcher] = {}  # project id -> Watcher
-_lock = threading.Lock()
+_runtime_condition = threading.Condition()
+_busy_projects: set[str] = set()
+_runtime_phase = "open"
+_runtime_generation = 0
 PREVIEW_PORT = 0
 _INSTANCE = os.urandom(16).hex()
 
 
 def _project(pid: str) -> dict:
     return core.find_project(pid, prefer_id=True)
+
+
+@contextmanager
+def _runtime_project(ref: str):
+    """Serialize changes to one project, including removal and aliases of the same ID."""
+    with _runtime_condition:
+        generation = _runtime_generation
+        original = None
+        while True:
+            if _runtime_phase != "open" or generation != _runtime_generation:
+                raise core.HubError("服务正在关闭，请在重启后重试。", code="server_stopping")
+            proj = _project(ref)
+            pid = proj["id"]
+            if original is not None and (pid, proj.get("boardKey")) != original:
+                raise core.HubError("等待期间项目登记已更换，请刷新项目后重试。", code="project_changed")
+            if pid not in _busy_projects:
+                _busy_projects.add(pid)
+                break
+            # A removal can finish while waiting. Resolve the live registration again.
+            original = (pid, proj.get("boardKey"))
+            _runtime_condition.wait_for(lambda: pid not in _busy_projects or generation != _runtime_generation)
+    try:
+        yield proj
+    finally:
+        with _runtime_condition:
+            _busy_projects.remove(pid)
+            _runtime_condition.notify_all()
 
 
 # ---------------------------------------------------------------- handlers
@@ -153,6 +184,10 @@ def api_post(path: str, body: dict) -> object:
     if parts == ["github", "grants"]:
         return github.set_grants(body.get("grants"), body.get("defaultPrivate"))
     if len(parts) >= 3 and parts[0] == "projects":
+        action = parts[2]
+        if action in ("run", "stop", "watch", "remove"):
+            with _runtime_project(parts[1]) as proj:
+                return _change_runtime(proj, action, body)
         proj = _project(parts[1])
         root, action = proj["path"], parts[2]
         if action == "confirm-push":
@@ -162,8 +197,7 @@ def api_post(path: str, body: dict) -> object:
         if action == "sync":
             return core.sync_branch(proj, body.get("branch") or None, body.get("remote") or None,
                                     body.get("fromBranch") or None, strategy=body.get("strategy") or "rebase",
-                                    use_fetch_url=body.get("source") == "upstream",
-                                    expected_sha=body.get("expectedSha"), expected_destination=body.get("expectedDestination"))
+                                    use_fetch_url=body.get("source") == "upstream", **git_requests.recovery_guards(body))
         if action == "board-record":
             return board.record(proj, body.get("sha", ""), body.get("goal"))
         if action == "pin":
@@ -178,20 +212,11 @@ def api_post(path: str, body: dict) -> object:
                                   None, bool(body.get("existing")), check_grant=False)
         if action == "update":
             return core.update_project(proj["id"], body)
-        if action == "remove":
-            _stop_all(proj["id"])
-            core.remove_project(proj["id"])
-            return {"ok": True}
         if action == "git-init":
             core.git_init(root)
             return {"ok": True}
         if action == "commit":
-            if "expectedHead" in body and body["expectedHead"] is None:
-                raise core.HubError("expectedHead 需要完整提交 SHA。", code="invalid_expected_head")
-            return board.commit(proj, body.get("branch", ""), body["message"],
-                                body.get("files"), body.get("base"), body.get("author"), goal=body.get("goal"),
-                                expected_head=body.get("expectedHead"), if_changed=body.get("ifChanged", False),
-                                request_id=body.get("requestId"))
+            return git_requests.commit(proj, body)
         if action == "checkout":
             core.checkout(root, body["branch"], bool(body.get("create")))
             return {"ok": True}
@@ -217,35 +242,6 @@ def api_post(path: str, body: dict) -> object:
         if action == "open":
             core.open_in(root, body.get("target", "vscode"), body.get("file"), body.get("line"))
             return {"ok": True}
-        if action == "run":
-            with _lock:
-                cmd = body.get("command") or proj.get("run")
-                if not isinstance(cmd, str) or not cmd.strip():
-                    raise core.HubError("没有运行命令")
-                old = RUNS.get(proj["id"])
-                if "previousId" in body and body["previousId"] != (old.id if old else None):
-                    raise core.HubError("另一窗口已启动新的运行。本次操作已取消，请核对最新输出后重试。", code="run_changed")
-                if old and old.running:
-                    old.stop()
-                r = core.Run(proj, cmd)
-                RUNS[proj["id"]] = r
-            return {"id": r.id}
-        if action == "stop":
-            with _lock:
-                run = RUNS.get(proj["id"])
-                if run and body.get("id", run.id) != run.id:
-                    return {"ok": False, "message": "当前运行已变化，本次停止已取消。"}
-                if run:
-                    run.stop()
-            return {"ok": True}
-        if action == "watch":
-            with _lock:
-                if body.get("on", True):
-                    if proj["id"] not in WATCHERS:
-                        WATCHERS[proj["id"]] = core.Watcher(proj)
-                elif proj["id"] in WATCHERS:
-                    WATCHERS.pop(proj["id"]).stop()
-            return {"watching": proj["id"] in WATCHERS}
         if action == "check":
             return core.full_check(proj, with_command=body.get("command", True))
     raise core.HubError(f"未知接口：{path}")
@@ -274,13 +270,53 @@ def pick_folder(title: str) -> str:
     return os.path.normpath(r.stdout.decode("utf-8", "replace").strip()) if r.stdout.strip() else ""
 
 
+def _change_runtime(proj, action, body):
+    pid = proj["id"]
+    if action == "run":
+        cmd = body.get("command") or proj.get("run")
+        if not isinstance(cmd, str) or not cmd.strip():
+            raise core.HubError("没有运行命令")
+        old = RUNS.get(pid)
+        if "previousId" in body and body["previousId"] != (old.id if old else None):
+            raise core.HubError("另一窗口已启动新的运行。本次操作已取消，请核对最新输出后重试。", code="run_changed")
+        if old and old.running:
+            old.stop()
+        run = core.Run(proj, cmd)
+        RUNS[pid] = run
+        return {"id": run.id}
+    if action == "stop":
+        run = RUNS.get(pid)
+        if run and body.get("id", run.id) != run.id:
+            return {"ok": False, "message": "当前运行已变化，本次停止已取消。"}
+        if run:
+            run.stop()
+        return {"ok": True}
+    if action == "watch":
+        if body.get("on", True):
+            if pid not in WATCHERS:
+                WATCHERS[pid] = core.Watcher(proj)
+        elif pid in WATCHERS:
+            WATCHERS[pid].stop()
+            del WATCHERS[pid]
+        return {"watching": pid in WATCHERS}
+    if action == "remove":
+        _stop_all(pid)
+        core.remove_project(pid)
+        return {"ok": True}
+    raise core.HubError(f"未知运行操作：{action}")
+
+
 def _stop_all(pid: str) -> None:
-    run = RUNS.pop(pid, None)
-    if run:
-        run.stop()
-    w = WATCHERS.pop(pid, None)
-    if w:
-        w.stop()
+    run = RUNS.get(pid)
+    try:
+        if run:
+            run.stop()
+            del RUNS[pid]
+    finally:
+        watcher = WATCHERS.get(pid)
+        if watcher:
+            watcher.stop()
+            del WATCHERS[pid]
 
 
 def _preview_charset(fh, size):
@@ -341,12 +377,16 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self._json(200, fn())
         except core.HubError as e:
-            if (e.details.get("conflict") or e.details.get("reason") == "superseded"
-                    or e.details.get("requestId") or e.details.get("code") in ("preview_already_pushed", "preview_declined", "run_changed")
-                    or (e.details.get("status") == "reconcile" and e.details.get("destinations"))):
-                self._json(409, {**e.details, "error": str(e)})
+            code = e.details.get("code")
+            if code == "server_stopping":
+                status = 503
+            elif (e.details.get("conflict") or e.details.get("reason") == "superseded" or e.details.get("requestId")
+                  or code in ("preview_already_pushed", "preview_declined", "run_changed", "project_changed")
+                  or (e.details.get("status") == "reconcile" and e.details.get("destinations"))):
+                status = 409
             else:
-                self._json(400, {"error": str(e)})
+                status = 400
+            self._json(status, {**e.details, "error": str(e)})
         except (KeyError, ValueError, OSError) as e:
             self._json(400, {"error": f"{type(e).__name__}: {e}"})
         except Exception as e:  # pragma: no cover
@@ -446,7 +486,7 @@ class HubHTTPServer(ThreadingHTTPServer):
 
 def start(port: int = 8790) -> tuple[ThreadingHTTPServer, str]:
     """Bind both servers and start them on background threads. Returns (httpd, url)."""
-    global PREVIEW_PORT
+    global PREVIEW_PORT, _runtime_phase
     mimetypes.add_type("application/javascript", ".js")
     mimetypes.add_type("application/javascript", ".mjs")
     httpd = HubHTTPServer(("127.0.0.1", port), Handler)
@@ -464,6 +504,9 @@ def start(port: int = 8790) -> tuple[ThreadingHTTPServer, str]:
         httpd.server_close()
         raise
     preview.daemon_threads = True
+    with _runtime_condition:
+        _runtime_condition.wait_for(lambda: _runtime_phase != "closing")
+        _runtime_phase = "open"
     PREVIEW_PORT = preview.server_address[1]
     threading.Thread(target=preview.serve_forever, daemon=True).start()
     httpd.preview = preview
@@ -472,10 +515,27 @@ def start(port: int = 8790) -> tuple[ThreadingHTTPServer, str]:
 
 
 def shutdown() -> None:
-    for r in RUNS.values():
-        r.stop()
-    for w in WATCHERS.values():
-        w.stop()
+    global _runtime_phase, _runtime_generation
+    first_error = None
+    with _runtime_condition:
+        _runtime_condition.wait_for(lambda: _runtime_phase != "closing")
+        _runtime_phase = "closing"
+        _runtime_generation += 1
+        _runtime_condition.notify_all()
+        _runtime_condition.wait_for(lambda: not _busy_projects)
+    try:
+        for pid in dict.fromkeys((*RUNS, *WATCHERS)):
+            try:
+                _stop_all(pid)
+            except (core.HubError, OSError) as exc:
+                if first_error is None:
+                    first_error = exc
+    finally:
+        with _runtime_condition:
+            _runtime_phase = "closed"
+            _runtime_condition.notify_all()
+    if first_error:
+        raise first_error
 
 
 def write_endpoint(url: str) -> None:

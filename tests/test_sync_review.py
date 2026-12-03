@@ -1,12 +1,15 @@
 import json
 import os
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
-from hub import board, core, push_review
+from hub import board, core, mcp_server, push_review, server
 
 
 class SyncReviewTests(unittest.TestCase):
@@ -56,6 +59,44 @@ class SyncReviewTests(unittest.TestCase):
         self.assertEqual((self.repo / "incoming.txt").read_text(), "remote")
         self.assertEqual(self.git(self.repo, "diff", "--cached", "--name-only"), "staged.txt")
         self.assertEqual(self.git(self.repo, "show", ":staged.txt"), "already staged")
+
+    def test_http_and_mcp_enforce_the_same_git_receipt_guards(self):
+        self.enterContext(patch.object(core, "REGISTRY_FILE", core.DATA_DIR / "hub.json"))
+        project = core.add_project(str(self.repo))
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        self.addCleanup(httpd.server_close)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.shutdown)
+        connection = HTTPConnection("127.0.0.1", httpd.server_port, timeout=10)
+        self.addCleanup(connection.close)
+
+        def post(operation, fields):
+            connection.request("POST", f"/api/projects/{project['id']}/{operation}", json.dumps(fields),
+                               headers={"Content-Type": "application/json", "X-Hub": "1"})
+            response = connection.getresponse()
+            return response.status, json.loads(response.read())
+
+        for operation, fields, code in (
+                ("commit", {"message": "wrong baseline", "expectedHead": None}, "invalid_expected_head"),
+                ("sync", {"expectedSha": None}, "invalid_expected_sha"),
+                ("sync", {"expectedDestination": None}, "invalid_expected_destination"),
+                ("sync", {"expectedSha": self.remote}, "unexpected_local_sha")):
+            with self.subTest(operation=operation, fields=fields):
+                status, receipt = post(operation, fields)
+                agent = mcp_server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                    "name": "hub_" + operation, "arguments": {"project": "id:" + project["id"], **fields}}})["result"]
+                self.assertEqual(status, 400)
+                self.assertEqual(receipt["code"], code)
+                self.assertTrue(agent["isError"])
+                self.assertEqual(receipt, agent["structuredContent"])
+                self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), self.base)
+                self.assertFalse((self.repo / "incoming.txt").exists())
+        status, result = post("sync", {"source": "upstream", "strategy": "", "remote": ""})
+        self.assertEqual(status, 200)
+        self.assertEqual(result["sha"], self.base)  # The desktop can explicitly read the fetch URL.
+        status, result = post("sync", {})  # Omitted guards use the push destination.
+        self.assertEqual(status, 200)
+        self.assertEqual(result["sha"], self.remote)
         self.assertEqual(core.sync_branch(self.project)["nextPreviewArguments"]["expectedSha"], result["sha"])
 
     def test_locked_ref_and_overlapping_untracked_file_preserve_index(self):

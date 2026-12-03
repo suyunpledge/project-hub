@@ -35,6 +35,186 @@ class CommitRequestTests(unittest.TestCase):
     def git(self, *args):
         return core.git(str(self.repo), *args).strip()
 
+    def paused_file(self, branch, name):
+        args = dict(project=self.project, branch=branch, files=[name], message="deliver " + name,
+                    request_id=branch + "-" + name, expected_head=self.git("rev-parse", "main"),
+                    author="Original Agent <original@example.invalid>")
+        (self.repo / name).write_bytes(("captured " + name).encode())
+        with self.assertRaises(core.HubError) as held:
+            board.commit(**args)
+        self.assertEqual(held.exception.details["reason"], "git_lock_exists")
+        return args, held.exception.details["candidateSha"]
+
+    def test_distinct_paused_files_resume_from_immutable_commits_in_original_requests(self):
+        self.git("branch", "topic")
+        lock = self.repo / ".git/refs/heads/topic.lock"
+        lock.write_bytes(b"other writer")
+        first, first_sha = self.paused_file("topic", "one")
+        second, original = self.paused_file("topic", "two")
+        self.assertEqual(lock.read_bytes(), b"other writer")
+        lock.unlink()
+        self.assertEqual(board.commit(**first)["sha"], first_sha)
+        (self.repo / "two").write_bytes(b"later draft")
+        ref = "refs/heads/topic"
+        lock.write_bytes(b"another writer after the first request")
+        with self.assertRaises(core.HubError) as busy:
+            board.commit(**second)
+        self.assertEqual(busy.exception.details["reason"], "git_lock_exists")
+        self.assertEqual(busy.exception.details["candidateSha"], original)
+        self.assertEqual(lock.read_bytes(), b"another writer after the first request")
+        lock.unlink()
+        git = core._run_git
+        def lose_reprepare_receipt(path, *args, **opts):
+            result = git(path, *args, **opts)
+            if args[:2] == ("update-ref", "--stdin") and f"verify {ref} " in opts.get("input", ""):
+                self.assertEqual(result.returncode, 0, result.stderr)
+                raise OSError("connection lost after the refreshed pending record was written")
+            return result
+        with patch.object(core, "_run_git", side_effect=lose_reprepare_receipt), self.assertRaises(core.HubError):
+            board.commit(**second)
+        self.assertEqual(self.git("rev-parse", "topic"), first_sha)
+        self.git("gc", "--prune=now")
+        self.assertEqual(self.git("show", original + ":two"), "captured two")
+        finished = board.commit(**second)
+        replay = board.commit(**second)
+        self.assertEqual(finished["originalCandidateSha"], original)
+        self.assertNotEqual(original, finished["sha"])
+        self.assertEqual(replay["sha"], finished["sha"])
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(self.git("log", "-1", "--format=%an <%ae>", "topic"), second["author"])
+        self.assertEqual(self.git("rev-parse", "topic^"), first_sha)
+        self.assertEqual(self.git("show", "topic:two"), "captured two")
+        self.assertEqual((self.repo / "two").read_bytes(), b"later draft")
+        self.assertEqual(self.git("rev-list", "--count", "main..topic"), "2")
+        self.assertEqual([n["sha"] for n in board.read(self.project)["entries"]], [first_sha, finished["sha"]])
+
+    def test_recovery_reads_ids_from_a_long_reflog_entry(self):
+        baseline = self.git("rev-parse", "main")
+        ref = "refs/heads/topic"
+        self.git("update-ref", "--create-reflog", "-m", "create " + "x" * 6000, ref, baseline)
+        lock = self.repo / ".git/refs/heads/topic.lock"
+        lock.write_bytes(b"other writer")
+        args, candidate = self.paused_file("topic", "ours")
+        lock.unlink()
+        peer = self.git("commit-tree", baseline + "^{tree}", "-p", baseline, "-m", "peer")
+        self.git("update-ref", ref, peer, baseline)
+        (self.repo / "ours").write_bytes(b"later draft")
+        finished = board.commit(**args)
+        self.assertEqual(finished["originalCandidateSha"], candidate)
+        self.assertEqual(self.git("rev-parse", "topic^"), peer)
+        self.assertEqual(self.git("show", "topic:ours"), "captured ours")
+        self.assertEqual((self.repo / "ours").read_bytes(), b"later draft")
+        self.assertEqual(board.commit(**args)["sha"], finished["sha"])
+
+    def test_target_advances_during_both_initial_publication_and_recovery(self):
+        self.git("branch", "topic")
+        baseline = self.git("rev-parse", "topic")
+        source = self.repo / "report"
+        source.write_bytes(b"frozen")
+        args = dict(project=self.project, branch="topic", message="report", files=["report"], request_id="twice")
+        publish, heads = core.publish_prepared_commit, []
+        def publish_after_peer(path, proof, receipt, **opts):
+            before = self.git("rev-parse", "topic")
+            peer = self.git("commit-tree", before + "^{tree}", "-p", before, "-m", "peer")
+            self.git("update-ref", "refs/heads/topic", peer, before)
+            heads.append(peer)
+            source.write_bytes(b"next draft")
+            return publish(path, proof, receipt, **opts)
+        with patch.object(core, "publish_prepared_commit", side_effect=publish_after_peer), self.assertRaises(core.HubError) as paused:
+            board.commit(**args)
+        self.assertEqual(len(heads), 2)
+        self.assertEqual(paused.exception.details["reason"], "target_advanced_again")
+        self.assertTrue(paused.exception.details["retryable"])
+        self.assertFalse(paused.exception.details["requiresReview"])
+        self.assertEqual(paused.exception.details["actualHead"], heads[-1])
+        result = board.commit(**args)
+        self.assertEqual(result["originalCandidateSha"], paused.exception.details["originalCandidateSha"])
+        self.assertEqual(self.git("rev-parse", "topic^"), heads[-1])
+        self.assertEqual(self.git("show", "topic:report"), "frozen")
+        self.assertEqual(self.git("rev-list", "--count", baseline + "..topic"), "3")
+        self.assertEqual(source.read_bytes(), b"next draft")
+        self.assertEqual(board.commit(**args)["sha"], result["sha"])
+
+    def test_ref_and_reflog_visibility_lag_require_same_id_retry_in_both_directions(self):
+        branch = "lag"
+        ref = "refs/heads/" + branch
+        self.git("branch", branch)
+        baseline = self.git("rev-parse", "main")
+        log = self.repo / ".git" / "logs" / ref
+        prefix = log.read_bytes()
+        lock = self.repo / ".git" / (ref + ".lock")
+        lock.write_bytes(b"external writer")
+        args, candidate = self.paused_file(branch, "work.txt")
+        lock.unlink()
+        peer = self.git("commit-tree", baseline + "^{tree}", "-p", baseline, "-m", "peer")
+        self.git("update-ref", ref, peer, baseline)
+        advanced = log.read_bytes()
+        read_ref = core._commit_ref
+        for stale in ("ref", "reflog"):
+            with self.subTest(stale=stale):
+                if stale == "reflog":
+                    log.write_bytes(prefix)
+                def visible(path, name):
+                    return baseline if stale == "ref" and ref == name else read_ref(path, name)
+                with patch.object(core, "_commit_ref", side_effect=visible), self.assertRaises(core.HubError) as paused:
+                    board.commit(**args)
+                detail = paused.exception.details
+                self.assertEqual(detail["reason"], "reflog_not_current")
+                self.assertFalse(detail["requiresReview"])
+                self.assertTrue(detail["retryable"])
+                self.assertTrue(detail["retryWithSameRequestId"])
+                self.assertEqual(detail["visibleReflogHead"], peer if stale == "ref" else baseline)
+                self.assertEqual(detail["actualHead"], baseline if stale == "ref" else peer)
+                self.assertEqual(detail["candidateSha"], candidate)
+                self.assertEqual(detail["requestId"], args["request_id"])
+                self.assertEqual(self.git("rev-parse", ref), peer)
+        log.write_bytes(advanced)
+        run_git = core._run_git
+        def unavailable(path, *cmd, **kwargs):
+            if cmd[0] == "merge-tree":
+                return subprocess.CompletedProcess(cmd, 128, b"", b"shared object storage unavailable")
+            return run_git(path, *cmd, **kwargs)
+        with patch.object(core, "_run_git", side_effect=unavailable), self.assertRaises(core.HubError) as failed:
+            board.commit(**args)
+        self.assertEqual(failed.exception.details["reason"], "target_unreadable")
+        self.assertEqual(failed.exception.details["detail"], "shared object storage unavailable")
+        self.assertEqual(self.git("rev-parse", ref), peer)
+        finished = board.commit(**args)
+        self.assertEqual(finished["originalCandidateSha"], candidate)
+        self.assertEqual(self.git("rev-parse", ref + "^"), peer)
+        self.assertEqual(board.commit(**args)["sha"], finished["sha"])
+
+    def test_paused_candidate_refuses_overlapping_reverted_or_unverifiable_history(self):
+        base = self.git("rev-parse", "main")
+        for branch in ("overlap", "rewind", "expired"):
+            with self.subTest(branch=branch):
+                self.git("branch", branch)
+                lock = self.repo / (".git/refs/heads/" + branch + ".lock")
+                lock.write_bytes(b"other writer")
+                args, candidate = self.paused_file(branch, "work.txt")
+                lock.unlink()
+                if branch == "overlap":
+                    (self.repo / "work.txt").write_bytes(b"peer version")
+                    peer = board.commit(self.project, branch, "peer", ["work.txt"])["sha"]
+                    tip = self.git("commit-tree", base + "^{tree}", "-p", peer, "-m", "undo peer changes")
+                else:
+                    peer = self.git("commit-tree", base + "^{tree}", "-p", base, "-m", "peer")
+                    self.git("update-ref", "refs/heads/" + branch, peer, base)
+                    if branch == "rewind":
+                        self.git("update-ref", "refs/heads/" + branch, base, peer)
+                    else:
+                        self.git("reflog", "expire", "--expire=now", "refs/heads/" + branch)
+                    tip = self.git("commit-tree", base + "^{tree}", "-p", base, "-m", "next advance")
+                self.git("update-ref", "refs/heads/" + branch, tip)
+                for _ in range(2):
+                    with self.assertRaises(core.HubError) as blocked:
+                        board.commit(**args)
+                    reason = "overlapping_files" if branch == "overlap" else "target_history_changed"
+                    self.assertEqual(blocked.exception.details["reason"], reason)
+                    self.assertTrue(blocked.exception.details["requiresReview"])
+                    self.assertEqual(blocked.exception.details["candidateSha"], candidate)
+                self.assertEqual(self.git("rev-parse", branch), tip)
+
     def test_existing_git_locks_are_reported_and_preserved_until_recovery(self):
         (self.repo / "selected.txt").write_bytes(b"reviewed bytes")
         baseline = self.git("rev-parse", "HEAD")
@@ -84,6 +264,125 @@ class CommitRequestTests(unittest.TestCase):
         sha = core.network_commit(args)["sha"]
         self.assertEqual(core.network_commit(args)["sha"], sha)
         self.assertEqual(self.git("rev-list", before + "..HEAD"), sha)
+
+    def test_first_receipt_lock_keeps_original_contents_across_gc_and_draft_edits(self):
+        request_id = "busy-first-receipt"
+        hashed = hashlib.sha256(request_id.encode()).hexdigest()
+        primary = "refs/project-hub/commit-requests/" + hashed[:2] + "/" + hashed[2:]
+        lock = self.repo / ".git" / (primary + ".lock")
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_bytes(b"owned by another Git")
+        (self.repo / "report").write_bytes(b"reviewed version")
+        self.git("branch", "topic")
+        args = dict(project=self.project, branch="topic", message="report", files=["report"], request_id=request_id)
+        with self.assertRaises(core.HubError) as stopped:
+            board.commit(**args)
+        self.assertEqual(stopped.exception.details["reason"], "git_lock_exists")
+        self.assertTrue(stopped.exception.details["snapshotRetained"])
+        self.assertIn("原候选快照已保留", str(stopped.exception))
+        candidate = stopped.exception.details["candidateSha"]
+        (self.repo / "report").write_bytes(b"later draft")
+        self.git("gc", "--prune=now")
+        with self.assertRaises(core.HubError) as blocked_again:
+            board.commit(**args)
+        self.assertEqual(blocked_again.exception.details["reason"], "git_lock_exists")
+        self.assertEqual(blocked_again.exception.details["candidateSha"], candidate)
+        with self.assertRaises(core.HubError) as mismatch:
+            board.commit(**{**args, "message": "another task"})
+        self.assertEqual(mismatch.exception.details["code"], "commit_request_mismatch")
+        self.assertEqual(lock.read_bytes(), b"owned by another Git")
+        self.assertEqual(self.git("rev-parse", "topic"), self.git("rev-parse", "main"))
+        lock.unlink()  # The fixture writer has released its own lock.
+        receipt = board.commit(**args)
+        self.assertEqual(receipt["sha"], candidate)
+        self.assertEqual(self.git("show", "topic:report"), "reviewed version")
+        self.assertEqual((self.repo / "report").read_bytes(), b"later draft")
+        self.assertEqual(board.commit(**args)["sha"], receipt["sha"])
+        self.assertEqual(self.git("rev-list", "--count", "main..topic"), "1")
+        self.assertEqual([row["sha"] for row in board.read(self.project)["entries"]], [receipt["sha"]])
+
+    def test_reflog_with_two_writers_from_one_old_tip_cannot_confirm_an_orphan(self):
+        baseline = self.git("rev-parse", "main")
+        self.git("branch", "topic")
+        (self.repo / "report").write_bytes(b"original")
+        args = dict(project=self.project, branch="topic", message="report", files=["report"], request_id="lost-branch")
+        sha = board.commit(**args)["sha"]
+        peer = self.git("commit-tree", baseline + "^{tree}", "-p", baseline, "-m", "peer")
+        self.git("update-ref", "-m", "peer rollback", "refs/heads/topic", peer, sha)
+        self.assertEqual(board.commit(**args)["sha"], sha)  # A connected, intentional rollback.
+        log = self.repo / ".git/logs/refs/heads/topic"
+        rows = log.read_bytes().splitlines(keepends=True)
+        self.assertTrue(rows[-1].startswith((sha + " " + peer).encode()))
+        rows[-1] = baseline.encode() + rows[-1][len(sha):]
+        log.write_bytes(b"".join(rows))  # SMB accepted two writes against the same old tip.
+        with self.assertRaises(core.HubError) as orphan:
+            board.commit(**args)
+        self.assertEqual(orphan.exception.details["reason"], "published_history_discontinuous")
+        self.assertTrue(orphan.exception.details["requiresReview"])
+        self.assertEqual(orphan.exception.details["candidateSha"], sha)
+        self.assertEqual(orphan.exception.details["actualHead"], peer)
+        self.assertIsNone(orphan.exception.details["committed"])
+        self.assertEqual(self.git("rev-parse", "topic"), peer)
+        self.assertEqual(log.read_bytes(), b"".join(rows))
+        self.assertEqual(self.git("show", sha + ":report"), "original")
+
+    def test_both_receipt_locks_require_verifying_original_contents(self):
+        request_id = "both-receipts-busy"
+        digest = hashlib.sha256(request_id.encode()).hexdigest()
+        locks = []
+        for namespace in ("commit-requests", "blocked-commit-requests"):
+            lock = self.repo / ".git/refs/project-hub" / namespace / digest[:2] / (digest[2:] + ".lock")
+            lock.parent.mkdir(parents=True)
+            lock.write_bytes(b"busy")
+            locks.append(lock)
+        self.git("branch", "topic")
+        (self.repo / "report").write_bytes(b"original")
+        with self.assertRaises(core.HubError) as held:
+            board.commit(self.project, "topic", "report", ["report"], request_id=request_id)
+        self.assertEqual(held.exception.details["reason"], "git_lock_exists")
+        self.assertEqual(held.exception.details["lockOwnerStatus"], "unverified")
+        self.assertIsNone(held.exception.details["snapshotRetained"])
+        self.assertIn("核对所选文件的内容", str(held.exception))
+        self.assertEqual([lock.read_bytes() for lock in locks], [b"busy", b"busy"])
+        self.assertEqual(self.git("rev-parse", "topic"), self.git("rev-parse", "main"))
+
+    def test_active_git_writer_finishes_and_its_successful_receipt_wins(self):
+        request_id = "ack-being-recorded"
+        digest = hashlib.sha256(request_id.encode()).hexdigest()
+        ref = "refs/project-hub/commit-requests/" + digest[:2] + "/" + digest[2:]
+        source = self.repo / "work"
+        source.write_bytes(b"first submission")
+        args = dict(project=self.project, branch="topic", message="edit", files=["work"], request_id=request_id)
+        submitted = board.commit(**args)
+        published = self.git("rev-parse", ref)
+        self.git("update-ref", "-d", ref, published)
+        source.write_bytes(b"next draft")
+        with subprocess.Popen(["git", "-C", str(self.repo), "update-ref", "--stdin"], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as writer:
+            try:
+                writer.stdin.write(f"start\ncreate {ref} {published}\nprepare\n".encode("ascii"))
+                writer.stdin.flush()
+                self.assertEqual(writer.stdout.readline().strip(), b"start: ok")
+                self.assertEqual(writer.stdout.readline().strip(), b"prepare: ok")
+                lock = self.repo / ".git" / (ref + ".lock")
+                original_lock = lock.read_bytes()
+                with self.assertRaises(core.HubError) as blocked:
+                    board.commit(**args)
+                self.assertEqual(blocked.exception.details["reason"], "git_lock_exists")
+                self.assertIsNone(writer.poll())
+                self.assertEqual(lock.read_bytes(), original_lock)
+                writer.stdin.write(b"commit\n")
+                writer.stdin.flush()
+                self.assertEqual(writer.stdout.readline().strip(), b"commit: ok")
+            finally:
+                writer.stdin.close()
+        self.assertEqual(writer.returncode, 0)
+        replay = board.commit(**args)
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(replay["sha"], submitted["sha"])
+        self.assertEqual(self.git("rev-list", "main..topic"), submitted["sha"])
+        self.assertEqual(source.read_bytes(), b"next draft")
+        self.assertEqual([item["sha"] for item in board.read(self.project)["entries"]], [submitted["sha"]])
 
     def test_abandoned_private_index_cleanup_is_scoped_to_its_slot_and_attempt(self):
         slot = self.root / "7.lock"

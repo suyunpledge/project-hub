@@ -59,6 +59,13 @@ class CommitRetryUiTests(unittest.TestCase):
                     return route.fulfill(json={"status": "committed", "committed": True, "sha": sha, "branch": "main",
                         "requestReceiptPending": pending, "replayed": not pending,
                         "board": {"recorded": not pending, "pending": pending, "message": "留言登记待核实"}})
+                if len(intent) == 6:
+                    return route.fulfill(status=409, json={"code": "commit_outcome_unknown", "requiresReview": True,
+                        "reason": "git_lock_exists", "error": "Git 无法创建已存在的锁文件 main.lock。"})
+                if len(intent) == 7:
+                    return route.fulfill(status=409, json={"code": "commit_outcome_unknown", "requiresReview": False,
+                        "reason": "reflog_not_current", "error": "请等待共享盘的分支和引用日志一致，再用原编号重试。",
+                        "actualHead": base, "visibleReflogHead": sha, "retryWithSameRequestId": True})
                 response = route.fetch(timeout=60_000)
                 receipts.append(response.json())
                 if len(receipts) == 1:
@@ -125,5 +132,20 @@ class CommitRetryUiTests(unittest.TestCase):
                 expect(retry).to_be_hidden()
                 expect(review).to_be_hidden()
                 self.assertEqual(intent[3], intent[4])
+            with self.subTest("waiting for SMB visibility replaces the old lock warning on the same request"):
+                page.locator('#chg-list [data-path="unrelated.txt"]').check()
+                page.locator("#cm-msg").fill("recover from lock")
+                page.locator("#commit-form button[type=submit]").click()
+                expect(review).to_contain_text("main.lock")
+                retry.click()
+                expect(review).to_contain_text("引用日志 " + sha)
+                expect(review).not_to_contain_text("main.lock")
+                page.reload()
+                expect(review).to_contain_text("当前分支 " + base)
+                expect(page.get_by_role("button", name="已核对，结束本次重试")).to_be_hidden()
+                retry.click()
+                expect(retry).to_be_hidden()
+                expect(review).to_be_hidden()
+                self.assertEqual(intent[5:], [intent[5]] * 3)
             self.assertEqual(errors, [])
             browser.close()

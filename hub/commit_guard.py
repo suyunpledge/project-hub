@@ -29,6 +29,52 @@ def is_ancestor(path, branch, expected, actual):
                      allow_one=True).returncode == 0
 
 
+def advanced_generation(path, proof, tip):
+    """Verify the reflog and Git's first-parent graph before reusing a captured delta."""
+    from . import reflog
+
+    before = proof["beforeSha"]
+    if not (before and tip):
+        raise core._prepared_conflict(proof, "target_history_changed", tip)
+    log_path = core.git(path, "rev-parse", "--git-path", "logs/" + proof["ref"]).strip()
+    try:
+        steps, generation = reflog.forward_updates(os.path.join(path, log_path), proof.get("refGeneration"), before)
+    except reflog.HistoryLimitExceeded:
+        raise core._prepared_conflict(proof, "history_verification_limit", tip) from None
+    except (FileNotFoundError, reflog.InvalidLog):
+        raise core._prepared_conflict(proof, "target_history_changed", tip) from None
+    # A network client can see either the loose ref or its reflog first. Both
+    # observed heads must lie on the same forward-only first-parent chain.
+    log_tip = steps[-1] if steps else before
+    latest = tip
+    if tip != log_tip and (tip == before or is_ancestor(path, proof["branch"], tip, log_tip)):
+        latest = log_tip
+    commits = core.git(path, "rev-list", f"--max-count={reflog.MAX_UPDATES + 1}", "--reverse", "--first-parent", "--parents",
+                       before + ".." + latest).splitlines()
+    if len(commits) > reflog.MAX_UPDATES:
+        raise core._prepared_conflict(proof, "history_verification_limit", tip)
+    ranks = {before: 0}
+    previous = before
+    for line in commits:
+        parents = line.split()
+        if len(parents) < 2 or parents[1] != previous:
+            raise core._prepared_conflict(proof, "target_history_changed", tip)
+        previous = parents[0]
+        ranks[previous] = len(ranks)
+    if previous != latest or tip not in ranks:
+        raise core._prepared_conflict(proof, "target_history_changed", tip)
+    rank = 0
+    for sha in steps:
+        if ranks.get(sha, -1) <= rank:
+            raise core._prepared_conflict(proof, "target_history_changed", tip)
+        rank = ranks[sha]
+    if log_tip != tip:
+        error = core._prepared_conflict(proof, "reflog_not_current", tip)
+        error.details.update(visibleReflogHead=log_tip, retryable=True)
+        raise error
+    return generation
+
+
 def check(path, branch, expected, actual, files):
     if not isinstance(expected, str) or not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", expected):
         raise core.HubError("expectedHead 需要工作开始时的完整提交 SHA。", code="invalid_expected_head")
@@ -198,7 +244,7 @@ def scan_conflict_markers(path, files=None):
         )
 
 
-def changed_files(path, before, after, files, *, branch=None):
+def changed_files(path, before, after, files, *, branch=None, include_history=False):
     # Also catch a tracked file replaced by a directory, or a directory by a file.
     # No pathspec on the Git command line, so large selections work on Windows.
     ignore_case = (os.path.normcase("A") == os.path.normcase("a") or
@@ -216,17 +262,40 @@ def changed_files(path, before, after, files, *, branch=None):
     except ValueError as exc:
         raise core.HubError("所选文件必须位于项目工作区内。", code="invalid_commit_paths") from exc
     ancestors = {parent for name in selected for parent in _parents(name)}
-    changed = run_check(path, branch, before, after, "diff", "--name-only", "--no-renames", "--no-relative", "-z",
-                        before, after, "--").stdout.decode("utf-8", "replace")
-    overlap = []
-    for name in changed.split("\0"):
-        if not name:
-            continue
-        key = path_key(name)
-        if (key in selected or key in ancestors or "." in selected
-                or any(parent in selected for parent in _parents(key))):
-            overlap.append(name)
-    return overlap
+    flags = ["--name-only", "--no-ext-diff", "--no-renames", "--no-relative", "-z"]
+    def overlaps(names):
+        found = {}
+        inspected = 0
+        for raw in names:
+            if include_history:
+                inspected += len(raw) + 1
+                if inspected > 32 * 1024 * 1024:
+                    raise core.HubError("分支改动路径清单超过 32 MiB 的自动核验范围。",
+                                        reason="history_verification_limit")
+            name = raw.decode("utf-8", "replace")
+            if not name:
+                continue
+            key = path_key(name)
+            if (key in selected or key in ancestors or "." in selected
+                    or any(parent in selected for parent in _parents(key))):
+                found[name] = None
+                if include_history and len(found) >= 50:
+                    break
+        return list(found)
+
+    if include_history:
+        # Include intervening edits even if a later commit undid them. In large
+        # histories Git may emit the same unrelated paths thousands of times.
+        from . import git_view
+        args = ["log", "--no-notes", "--no-show-signature", "--format=", "--first-parent",
+                "--diff-merges=first-parent", *flags, f"{before}..{after}", "--"]
+        with git_view._output(path, args) as (proc, stderr):
+            found = overlaps(git_view._fields(proc.stdout))
+            if not found:
+                git_view._check(proc, stderr)
+            return found
+    changed = run_check(path, branch, before, after, "diff", *flags, before, after, "--")
+    return overlaps(changed.stdout.split(b"\0"))
 
 
 def _parents(name):

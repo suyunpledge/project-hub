@@ -18,7 +18,7 @@ import sys
 import threading
 import traceback
 
-from . import __version__, board, core, github, manage, push_conflict, push_review, search
+from . import __version__, board, core, git_requests, github, manage, push_conflict, push_review, search
 
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SERVER = {"name": "project-hub", "title": "Project Hub", "version": __version__}
@@ -65,6 +65,9 @@ TOOLS = [
           "列出自己的文件并传入开始编辑时的 expectedHead，可接纳不重叠的并发提交。"
           "网络盘提交请预先分配 requestId，断线后使用相同编号和原参数重试。"
           "requiresReview=true 时请暂停自动重试，核对回执中的分支、候选提交或锁路径。"
+          "git_lock_exists 时保留锁，等写入者结束，或由管理员核实并处理遗留锁。"
+          "reflog_not_current 时等共享盘视图一致后按原编号重试。补交返回实际 sha 和原候选 originalCandidateSha。"
+          "unsafe_cifs_git_metadata 时从符合回执要求的挂载访问同一仓库；published_history_discontinuous 时核对服务器分支与候选。"
           "若已返回提交 SHA 而留言或终态回执待补，可用原 requestId 核实。"
           "ifChanged=true 时没有改动会返回 no_changes。只有 committed=true 时才用 nextPreviewArguments 预演。",
           {"project": PROJECT, "message": S, "branch": S, "files": ARR, "base": S, "goal": S,
@@ -143,13 +146,7 @@ def _call(name: str, a: dict, *, cancelled=None):
         info["boardPath"] = str(board.path_for(p))
         return info
     if name == "hub_commit":
-        p = core.find_project(a["project"])
-        if "expectedHead" in a and a["expectedHead"] is None:
-            raise core.HubError("expectedHead 需要完整提交 SHA。", code="invalid_expected_head")
-        return board.commit(p, a.get("branch", ""), a["message"], a.get("files"),
-                            a.get("base"), a.get("author"), goal=a.get("goal"),
-                            expected_head=a.get("expectedHead"), if_changed=a.get("ifChanged", False),
-                            request_id=a.get("requestId"))
+        return git_requests.commit(core.find_project(a["project"]), a)
     if name == "hub_board":
         return board.read(core.find_project(a["project"]))
     if name == "hub_board_record":
@@ -168,24 +165,19 @@ def _call(name: str, a: dict, *, cancelled=None):
             raise core.HubError("statusOnly 需要布尔值 true 或 false。", code="invalid_review_mode")
         return push_review.read(core.find_project(a["project"]), a["previewId"], status_only=status_only,
                                 wait_seconds=a.get("waitSeconds", 0), cancelled=cancelled)
-    if name in ("hub_push", "hub_sync"):
-        if "expectedSha" in a and a["expectedSha"] is None:
-            raise core.HubError("expectedSha 为空，请核对回执中的完整 SHA。", code="invalid_expected_sha")
-        if "expectedDestination" in a and a["expectedDestination"] is None:
-            raise core.HubError("expectedDestination 为空，请核对回执中的目标指纹。", code="invalid_expected_destination")
     if name == "hub_push":
+        guards = git_requests.recovery_guards(a)
         dry_run = a.get("dryRun", False)
         if not isinstance(dry_run, bool):
             raise core.HubError("dryRun 需要布尔值 true 或 false。", code="invalid_push_mode")
         if "previewId" in a:
             core._require_preview_id(a["previewId"])
         return core.push_project(core.find_project(a["project"]), a.get("branch"), a.get("remote"), a.get("to"),
-                                 dry_run, a.get("previewId"), expected_sha=a.get("expectedSha"), agent_push=True,
-                                 expected_destination=a.get("expectedDestination"))
+                                 dry_run, a.get("previewId"), agent_push=True, **guards)
     if name == "hub_sync":
+        guards = git_requests.recovery_guards(a)
         return core.sync_branch(core.find_project(a["project"]), a.get("branch"), a.get("remote"),
-                                a.get("fromBranch"), strategy=a.get("strategy", "rebase"),
-                                expected_sha=a.get("expectedSha"), expected_destination=a.get("expectedDestination"))
+                                a.get("fromBranch"), strategy=a.get("strategy", "rebase"), **guards)
     if name == "github_status":
         return github.status()
     if name == "github_create_repo":

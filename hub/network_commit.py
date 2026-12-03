@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -49,17 +50,71 @@ def _windows_remote(path):
     return any(part in device for part in ("\\mup", "redirector", "\\??\\unc\\", "winfsp.net"))
 
 
-def _linux_remote(path, lines):
-    fs_type, longest = "", -1
+def _linux_mounts(lines):
+    mounts = []
     for line in lines:
         before, sep, after = line.partition(" - ")
-        fields = before.split()
-        if not sep or len(fields) < 5:
+        fields, filesystem = before.split(), after.split()
+        if not sep or len(fields) < 6 or len(filesystem) < 3:
             continue
         mount = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), fields[4])
-        if len(mount) >= longest and (path == mount or path.startswith(mount.rstrip("/") + "/")):
-            fs_type, longest = after.split()[0], len(mount)
-    return fs_type in _NETWORK_FS
+        mounts.append((mount, filesystem[0], fields[5] + "," + filesystem[2]))
+    # Prefer the top (last) overmount when two mountpoints are identical.
+    return sorted(reversed(mounts), key=lambda entry: -len(entry[0]))
+
+
+def _covering_mount(path, mounts):
+    return next((entry for entry in mounts if path == entry[0] or path.startswith(entry[0].rstrip("/") + "/")), None)
+
+
+def _linux_remote(path, lines):
+    mount = _covering_mount(path, _linux_mounts(lines))
+    return bool(mount and mount[1] in _NETWORK_FS)
+
+
+class UnsafeCifsWrite(Exception):
+    """Do not let Git's publication-error reconciliation swallow a pre-write refusal."""
+
+    def __init__(self, mount, options):
+        self.mount = mount
+        self.options = options
+
+    def receipt(self, request_id, recovery, admitted):
+        hint = ("请让直接写入同一共享仓库的 Linux CIFS 客户端使用 actimeo=0，并设置 closetimeo=0 或 nolease，"
+                "启用服务端文件锁，使用 cache=strict 或 cache=none。恢复原共享后，以原请求编号和参数核实后重试。")
+        result = core.HubError("当前 CIFS 挂载可能在取得写锁后仍读到旧分支，已停止进一步更新 Git 引用和索引。" + hint,
+                               code="network_ref_cache_unsafe", reason="unsafe_cifs_git_metadata",
+                               requiresReview=True, committed=None if recovery or admitted else False,
+                               requestId=request_id, retryWithSameRequestId=True, mountpoint=self.mount,
+                               mountOptions=self.options, hint=hint)
+        if recovery:
+            result.details["recovery"] = recovery
+            if recovery.get("candidateSha"):
+                result.details["candidateSha"] = recovery["candidateSha"]
+        return result
+
+
+def _check_cifs_mount(path, lines):
+    mount = _covering_mount(path, _linux_mounts(lines))
+    if not mount or mount[1] not in ("cifs", "smb3", "smbfs"):
+        return
+    # Only expose consistency settings. Superblock options can also contain
+    # the server address and the mount account.
+    options = {}
+    for part in mount[2].split(","):
+        name, _, value = part.partition("=")
+        if name in ("actimeo", "acregmax", "acdirmax", "closetimeo", "nolease", "nobrl", "cache"):
+            options[name] = value
+    attrs = all(options.get(name, options.get("actimeo")) == "0" for name in ("acregmax", "acdirmax"))
+    fresh_handles = options.get("closetimeo") == "0" or "nolease" in options
+    if not attrs or not fresh_handles or "nobrl" in options or options.get("cache") == "loose":
+        raise UnsafeCifsWrite(mount[0], options)
+
+
+def check_git_storage(path):
+    if sys.platform.startswith("linux"):
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as mounts:
+            _check_cifs_mount(path, mounts)
 
 
 def is_network_path(path):
@@ -81,6 +136,99 @@ def is_network_path(path):
                 entries.append((len(match[1]), match[2]))
         return bool(entries and max(entries)[1] in _NETWORK_FS)
     return False
+
+
+def _network_pointer(path, network):
+    """Follow local links only, stopping before the first network filesystem probe."""
+    path = Path(os.path.abspath(path))
+    for _ in range(40):
+        if network(path):
+            return os.path.normcase(str(path))
+        for parent in reversed((path, *path.parents)):
+            if network(parent):
+                continue  # Do not probe remote ancestors of an explicitly local nested mount.
+            try:
+                target = os.readlink(parent)
+            except OSError:
+                continue
+            if os.name == "nt":
+                if target.lower().startswith("\\\\?\\unc\\"):
+                    target = "\\\\" + target[8:]
+                elif target.startswith("\\\\?\\"):
+                    target = target[4:]
+            path = Path(os.path.abspath(parent.parent / target / path.relative_to(parent)))
+            break
+        else:
+            return None
+    return None
+
+
+def _network_path_checker():
+    if sys.platform == "darwin":
+        # This probe visits parent directories, so read the OS mount list once.
+        listed = subprocess.run(["/sbin/mount"], capture_output=True, timeout=3, check=False)
+        mounts = [re.search(r" on (.+) \(([^, )]+)", line) for line in os.fsdecode(listed.stdout).splitlines()]
+        entries = sorted(((m[1], m[2]) for m in mounts if m), key=lambda pair: -len(pair[0]))
+        def network(value):
+            value = str(value)
+            return next((kind in _NETWORK_FS for mount, kind in entries
+                         if value == mount or value.startswith(mount.rstrip("/") + "/")), False)
+    elif sys.platform.startswith("linux"):
+        try:
+            with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as mounts:
+                entries = _linux_mounts(mounts)
+        except OSError:
+            return lambda value: False
+        def network(value):
+            entry = _covering_mount(os.path.abspath(value), entries)
+            return bool(entry and entry[1] in _NETWORK_FS)
+    else:
+        network = is_network_path
+    return network
+
+
+def local_git_network_layout(path):
+    """Locate a network symlink or external Git directory without starting Git."""
+    network = _network_path_checker()
+    resolved = _network_pointer(path, network)
+    if resolved:
+        return {"networkWorktree": True, "networkPath": resolved}
+    project_path = Path(os.path.abspath(path))
+    for root in (project_path, *project_path.parents):
+        marker = root / ".git"
+        admin = marker
+        storage = os.path.normcase(str(marker)) if network(marker) else None
+        if not storage:
+            try:
+                mode = marker.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return {}
+            if stat.S_ISLNK(mode) or getattr(os.path, "isjunction", lambda p: False)(marker):
+                storage = _network_pointer(marker, network)
+            try:
+                if not storage and marker.is_file():
+                    with marker.open("rb") as stream:
+                        pointer = stream.readline(8192).rstrip(b"\r\n")
+                    if not pointer.startswith(b"gitdir: "):
+                        return {}
+                    admin = root / os.fsdecode(pointer[8:])
+                    storage = _network_pointer(admin, network)
+                if not storage:
+                    pointer = admin / "commondir"
+                    if network(pointer) or pointer.is_symlink():
+                        storage = _network_pointer(pointer, network)
+                    if not storage and pointer.is_file():
+                        with pointer.open("rb") as stream:
+                            common = stream.readline(8192).rstrip(b"\r\n")
+                        storage = _network_pointer(admin / os.fsdecode(common), network)
+            except OSError:
+                return {}
+        if storage:
+            return {"networkGitStorage": storage, "networkGitRoot": core._path_key(root)}
+        break
+    return {}
 
 
 def local_worker_directory():
@@ -245,6 +393,8 @@ _IO_ERRNOS = {getattr(errno, name, None) for name in ("EIO", "ESTALE", "ENOTCONN
 _GIT_IO_ERROR = re.compile(
     r"^fatal: (?:(?:unable to write|error when closing) loose object file|"
     r"unable to (?:read|get) current working directory|cannot change to '(?:\\\\|//)[^\r\n]+'): [^\r\n]+\r?$|"
+    r"^fatal: couldn't read [^\r\n]*packed-refs: [^\r\n]+\r?$|"
+    r"^error: unable to write file [^\r\n]*/objects/[0-9a-f]{2}/[0-9a-f]+: [^\r\n]+\r?$|"
     r"^(?:fatal|error): .+: (?:input/output error|i/o error|remote i/o error|stale file handle|"
     r"transport endpoint is not connected|connection (?:reset by peer|timed out)|"
     r"network is (?:down|unreachable)|no route to host|the network path was not found|"
@@ -328,7 +478,7 @@ def submit(request):
         raise core.HubError("无法启动网络提交工作进程。", code="network_worker_unavailable", committed=False) from exc
     finished = threading.Event()
     admission = threading.Lock()
-    state = {"expired": False, "admitted": False, "confirmed": None, "reply": None}
+    state = {"expired": False, "admitted": False, "confirmed": None, "reply": None, "exit_code": None}
 
     def exchange():
         # The parent request thread must never wait in a pipe write or a network syscall.
@@ -338,6 +488,8 @@ def submit(request):
                 commands.flush()
                 for line in replies:
                     msg = json.loads(line)
+                    if not isinstance(msg, dict):
+                        return
                     if "confirmed" in msg:
                         with admission:
                             state["confirmed"] = msg["confirmed"]
@@ -349,13 +501,19 @@ def submit(request):
                             commands.write(b"G\n")
                             commands.flush()
                     else:
-                        state["reply"] = msg
+                        if "success" in msg or ("error" in msg and isinstance(msg.get("details"), dict)):
+                            state["reply"] = msg
                         return
         except (OSError, ValueError):
             pass  # A missing final receipt is classified using the last admission handshake.
         finally:
+            if state["reply"] is not None or state["confirmed"] is not None:
+                finished.set()  # Return a receipt without waiting for process cleanup.
+            code = proc.wait()
+            with admission:
+                if not state["expired"] and time.monotonic() < end:
+                    state["exit_code"] = code
             finished.set()
-            proc.wait()
             if not state["admitted"]:
                 _clear_abandoned_indexes(slot, token)
 
@@ -367,12 +525,22 @@ def submit(request):
             admitted = state["admitted"]
             reply = state["reply"]
             confirmed = state["confirmed"]
+            exit_code = state["exit_code"]
         if reply is not None and "success" in reply:
             return reply["success"]
         if confirmed is not None:
+            if reply and "error" in reply and reply["details"].get("requiresReview"):
+                return {**confirmed, "requiresReview": True,
+                        "requestReceiptIssue": {"error": reply["error"], **reply["details"]}}
             return confirmed  # Git's SHA was proven before receipt/board maintenance.
         if reply is not None and "error" in reply:
             raise core.HubError(reply["error"], **reply["details"])
+        if exit_code is not None:
+            phase = "本次提交已获准写入，结果待核实" if admitted else "本次提交尚未获准写入"
+            raise core.HubError(f"网络提交工作进程已退出（退出码 {exit_code}），未返回提交回执。{phase}。请用原编号和原参数重试。",
+                                code="commit_outcome_unknown" if admitted else "network_worker_failed",
+                                committed=None if admitted else False, workerExitCode=exit_code,
+                                requestId=request_id, retryWithSameRequestId=True)
         if admitted:
             # Git may own an index.lock or may already have published its ref. The
             # original worker alone finishes and records the result after reconnection.
@@ -442,6 +610,8 @@ def _work(*, watch_parent=False):
     core._git_extra.admit_network_write = admit
     core._git_extra.finish_network_commit = finish_commit
     core._git_extra.private_network_prepare = True
+    core._git_extra.network_git_common_dir = None
+    core._git_extra.pending_network_recovery = None
     try:
         token = payload.get("scratchToken")
         if isinstance(token, str) and re.fullmatch(r"[0-9a-f]{32}", token):
@@ -450,6 +620,10 @@ def _work(*, watch_parent=False):
             core._git_extra.private_index_prefix = f"hub-index-{slot.stem}-{token}-"
         project = request["project"]
         resolved = core._path_key(project["path"])
+        storage = project.get("networkGitStorage")
+        if storage and local_git_network_layout(project["path"]).get("networkGitStorage") != storage:
+            raise core.HubError("登记的共享 Git 管理目录已断开或发生变化，请恢复原目录后用原编号核实。",
+                                code="repository_unavailable", committed=False, retryWithSameRequestId=True)
         if project.get("networkWorktree") and (not core.is_network_worktree(project["path"], resolved=resolved) or
                 (project.get("networkPath") and project["networkPath"] != resolved)):
             raise core.HubError("网络挂载已断开，请恢复原工程挂载后重试。", code="repository_unavailable",
@@ -457,12 +631,15 @@ def _work(*, watch_parent=False):
         # A missing .git after a disconnect must not make Git discover a parent
         # repository, even if the disconnect happens after initial validation.
         root = project.get("networkGitRoot") or resolved
-        if root != resolved and (not Path(resolved).is_relative_to(root) or not core.is_network_worktree(root)):
+        if root != resolved and (not Path(resolved).is_relative_to(root) or (not storage and not core.is_network_worktree(root))):
             raise core.HubError("无法核实登记的网络 Git 根目录，请恢复原工程挂载后重试。", code="repository_unavailable",
                                 committed=False, retryWithSameRequestId=True)
         ceiling = "" if Path(root).parent == Path(root) else os.path.dirname(root)
         with core.git_environment({"GIT_CEILING_DIRECTORIES": ceiling}):
             reply = {"success": board._commit(**request)}
+    except UnsafeCifsWrite as exc:
+        error = exc.receipt(request["request_id"], core._git_extra.pending_network_recovery, admitted)
+        reply = {"error": str(error), "details": error.details}
     except core.HubError as exc:
         error = _retry_error(exc, request["request_id"], admitted)
         reply = {"error": str(error), "details": error.details}
@@ -472,6 +649,8 @@ def _work(*, watch_parent=False):
                                committed=False, retryWithSameRequestId=True))
         reply = {"error": str(error), "details": error.details}
     finally:
+        core._git_extra.network_git_common_dir = None
+        core._git_extra.pending_network_recovery = None
         core._git_extra.finish_network_commit = None
         finalizer.close()
         if watch:
@@ -482,4 +661,7 @@ def _work(*, watch_parent=False):
 
 
 if __name__ == "__main__":
-    _work(watch_parent=True)
+    # core imports the package module when it raises the CIFS admission error.
+    # Use that same class identity when launched through python -m.
+    from .network_commit import _work as run_worker
+    run_worker(watch_parent=True)

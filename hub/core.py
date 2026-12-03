@@ -8,12 +8,10 @@ from __future__ import annotations
 import hashlib
 from http.client import HTTPConnection, HTTPException
 import json
-import math
 import os
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -24,9 +22,11 @@ from contextlib import closing, contextmanager
 from copy import deepcopy
 from pathlib import Path
 from urllib.parse import quote, urlsplit
-from urllib.request import url2pathname
 
-from . import push_lock, push_preview
+from . import push_lock, push_preview, reflog
+from .errors import HubError
+from .runtime import (ANSI, CLEAN_SUMMARY, ERROR_HINT, NO_WINDOW, PROBLEM_PATTERNS, WIN,
+                      Run, _LogDiagnostics, _rel, parse_problems, run_once)
 
 ROOT = Path(__file__).resolve().parent.parent
 # An installed copy (marker written by the installer) keeps its data outside the program folder,
@@ -43,16 +43,6 @@ SKIP_DIRS = {
 }
 MAX_FILES = 20000
 MAX_READ = 2 * 1024 * 1024
-WIN = sys.platform == "win32"
-NO_WINDOW = subprocess.CREATE_NO_WINDOW if WIN else 0
-
-
-class HubError(Exception):
-    """User-facing error (bad input, git refusal, ...)."""
-
-    def __init__(self, message: str, **details):
-        super().__init__(message)
-        self.details = details
 
 
 # ---------------------------------------------------------------- registry
@@ -430,17 +420,20 @@ def register_projects(paths: list[str], group: str = "default", *, name: str | N
                     git_root = _network_git_root(full, key)
                     if git_root:
                         proj["networkGitRoot"] = git_root
+            elif not proj.get("networkWorktree") and not proj.get("networkGitStorage"):
+                from .network_commit import local_git_network_layout
+                proj.update(local_git_network_layout(full))
             board.ensure(proj)
             selected.append(proj)
     return selected, added
 
 
-def remember_network_worktree(project):
+def remember_network_worktree(project, layout=None):
     """Upgrade an older registration while its network mount is identifiable."""
     with transaction() as reg:
         for item in reg["projects"]:
             if item["id"] == project["id"] and item["path"] == project["path"]:
-                item["networkWorktree"] = True
+                item.update(layout or {"networkWorktree": True})
                 break
 
 
@@ -697,9 +690,13 @@ def network_commit(kwargs):
     return network.submit(kwargs)
 
 
-def _begin_repository_mutation():
+def _begin_repository_mutation(*, git_metadata=True):
     admit = getattr(_git_extra, "admit_network_write", None)
     if admit:
+        common = getattr(_git_extra, "network_git_common_dir", None)
+        if git_metadata and common:
+            from .network_commit import check_git_storage
+            check_git_storage(common)
         admit()
 
 
@@ -831,6 +828,10 @@ def _repository_write_lock(path: str, *, preserve_checkout: bool = False, expect
     # Passing this lock to that Git process keeps other writers waiting until it exits.
     directory = Path(lock_root) / common
     key = _path_key(directory)
+    if admit:
+        # Linked worktrees and subprojects can keep their shared refs on a
+        # different filesystem from both the worktree and its .git file.
+        _git_extra.network_git_common_dir = key
     checkout = _checkout_identity(path) if preserve_checkout else None
     inherited = os.environ.get("PROJECT_HUB_PARENT_WRITE_LOCK") == key
     try:
@@ -2048,11 +2049,14 @@ def _git_lock_error(detail, *, committed=None, **context):
     if not match:
         return None
     path = match[1]
-    hint = "请先确认其他 Git 写入是否已结束。若重连后该路径仍被占用，请让仓库管理员核对锁的归属，再用原编号重试。"
+    hint = ("请让仍在写入的 Agent 完成。若锁持续存在，请由管理员核对相关客户端和共享服务器上的写入者，"
+            "确认是遗留锁后再处理该路径，然后用原编号和原参数重试。")
+    if "snapshotRetained" in context:
+        hint += " 原候选快照已保留。" if context["snapshotRetained"] else " 原快照的保留状态待核实，请先核对所选文件的内容。"
     return HubError(f"Git 无法创建已存在的锁文件 {path}。{hint}",
                     code="repository_locked" if committed is False else "commit_outcome_unknown",
                     reason="git_lock_exists", committed=committed, requiresReview=True, retryWithSameRequestId=True,
-                    gitLockFile=path, detail=detail.strip(), hint=hint, **context)
+                    gitLockFile=path, lockOwnerStatus="unverified", detail=detail.strip(), hint=hint, **context)
 
 
 def _reconcile_git_failure(path, recovery, stderr):
@@ -2063,6 +2067,34 @@ def _reconcile_git_failure(path, recovery, stderr):
         if locked and not exc.details.get("requiresReview"):
             raise locked from exc
         raise
+
+
+def _verify_historical_receipt(path, recovery, sha, action):
+    """A rolled-back commit is valid evidence only if subsequent reflog entries form a chain."""
+    ref = recovery["ref"]
+    tip = _commit_ref(path, ref)
+    if not tip:
+        raise _unknown_commit(recovery)
+    ancestry = _run_git(path, "merge-base", "--is-ancestor", sha, tip)
+    if ancestry.returncode == 0:
+        return
+    if ancestry.returncode != 1:
+        raise _unknown_commit(recovery)
+
+    def unverified():
+        return HubError("回执中的提交不在当前分支，引用日志也无法证明它随后被正常移出。请核对原候选和当前分支。",
+                        code="commit_outcome_unknown", reason="published_history_discontinuous", committed=None,
+                        requiresReview=True, branch=recovery["branch"], candidateSha=sha, actualHead=tip,
+                        recovery=recovery, hint="保留原编号和候选提交，核对共享服务器上的分支与引用日志后再处理。")
+    log_name = git(path, "rev-parse", "--git-path", "logs/" + ref).strip()
+    try:
+        visible = reflog.tip_after_receipt(os.path.join(path, log_name), sha, action)
+    except (OSError, reflog.InvalidLog) as exc:
+        raise unverified() from exc
+    if visible != tip:
+        error = _prepared_conflict(recovery, "reflog_not_current", tip)
+        error.details.update(candidateSha=sha, visibleReflogHead=visible, retryable=True)
+        raise error
 
 
 def _observed_commit(path, recovery):
@@ -2094,15 +2126,20 @@ def _observed_commit(path, recovery):
         elif tree == recovery.get("expectedTree") and parents.partition(" ")[0] == (recovery["beforeSha"] or ""):
             matches.add(sha)
     if len(matches) == 1:
-        return matches.pop()
+        sha = matches.pop()
+        _verify_historical_receipt(path, recovery, sha, expected)
+        return sha
     if result.stdout:
         raise _unknown_commit(recovery, mismatched=True)
     return None
 
 
 def _recovered_commit(recovery, sha):
-    return {"branch": recovery["branch"], "sha": sha, "created": recovery["created"], "switched": False,
-            "recovered": True}
+    result = {"branch": recovery["branch"], "sha": sha, "created": recovery["created"], "switched": False,
+              "recovered": True}
+    if recovery.get("originalCandidateSha"):
+        result["originalCandidateSha"] = recovery["originalCandidateSha"]
+    return result
 
 
 def reconcile_commit(path, recovery, receipt=None):
@@ -2119,10 +2156,10 @@ def _ref_generation(path, ref):
     """Detect advance-and-rollback even when the current object ID again equals the baseline."""
     name = git(path, "rev-parse", "--git-path", "logs/" + ref).strip()
     try:
-        with open(os.path.join(path, name), "rb") as log:
-            length = log.seek(0, os.SEEK_END)
-            log.seek(max(0, length - 4096))
-            return ["reflog", length, hashlib.sha256(log.read()).hexdigest()]
+        return reflog.generation(os.path.join(path, name))
+    except reflog.InvalidLog as exc:
+        raise HubError("读取引用日志期间长度发生变化，请用原请求重试。", code="repository_unavailable",
+                       committed=False, retryable=True, retryWithSameRequestId=True) from exc
     except FileNotFoundError:
         # A repository with reflogs disabled can still have a stable loose ref generation.
         name = git(path, "rev-parse", "--git-path", ref).strip()
@@ -2138,13 +2175,19 @@ def _prepared_conflict(recovery, reason, tip=None):
                 "target_history_changed": "无法确认目标分支仍处于准备提交时的历史",
                 "branch_checked_out": "目标分支已被工作树检出", "target_symbolic": "目标现在是符号引用",
                 "target_unreadable": "无法核对目标分支", "candidate_missing": "无法核实原候选提交",
-                "invalid_recovery": "原请求的恢复信息无效"}
-    review = reason in ("target_changed", "target_history_changed", "branch_checked_out", "target_symbolic", "invalid_recovery")
+                "invalid_recovery": "原请求的恢复信息无效", "overlapping_files": "分支推进时也改动了所选路径",
+                "history_verification_limit": "分支推进超过自动核验的历史范围",
+                "reflog_not_current": "当前读取的分支与引用日志尚未一致"}
+    review = reason in ("target_changed", "target_history_changed", "branch_checked_out", "target_symbolic",
+                        "invalid_recovery", "overlapping_files", "history_verification_limit")
     hint = ("请暂停自动重试，对照原候选提交和目标分支，核对改动是否已纳入当前历史。" if review else
             "请核对原候选提交、目标分支和其他工作树。")
-    return HubError(f"{messages[reason]}，本次已停止。请核对原请求与分支 {recovery['branch']}。",
+    if reason == "reflog_not_current":
+        hint = "请等待共享盘的分支和引用日志一致，再用原编号及原参数重试。若持续不一致，请核对共享盘和仓库日志。"
+    advice = hint if reason == "reflog_not_current" else f"请核对原请求与分支 {recovery['branch']}。"
+    return HubError(f"{messages[reason]}，本次已停止。{advice}",
                     code="commit_outcome_unknown", reason=reason, committed=None, branch=recovery["branch"],
-                    actualHead=tip or None, expectedHead=recovery["beforeSha"], candidateSha=recovery["candidateSha"],
+                    actualHead=tip or None, expectedHead=recovery["beforeSha"], candidateSha=recovery.get("candidateSha"),
                     requiresReview=review, recovery=recovery, hint=hint)
 
 
@@ -2176,6 +2219,11 @@ def publish_prepared_commit(path, recovery, receipt, *, resuming=False):
         if resuming and actual:
             generation = recovery.get("refGeneration")
             if generation is None or _ref_generation(path, ref) != generation:
+                if generation is not None:
+                    from . import commit_guard
+                    # The loose ref can still show the baseline on a second SMB
+                    # mount even though the writer's forward reflog is visible.
+                    commit_guard.advanced_generation(path, recovery, actual)
                 raise _prepared_conflict(recovery, "target_history_changed", actual)
         if _commit_checkout(path, branch):
             raise _prepared_conflict(recovery, "branch_checked_out", actual)
@@ -2199,9 +2247,11 @@ def publish_prepared_commit(path, recovery, receipt, *, resuming=False):
             raise
         # A disconnect can interrupt the reply after either ref has been made durable.
         return reconcile_commit(path, recovery)
+    if getattr(_git_extra, "admit_network_write", None) and _observed_commit(path, recovery) != sha:
+        raise _unknown_commit(recovery)
     result = {"branch": branch, "sha": sha, "created": recovery["created"], "switched": False}
     if resuming:
-        result["recovered"] = True
+        return _recovered_commit(recovery, sha)
     return result
 
 
@@ -2360,7 +2410,8 @@ def commit_to_branch(path: str, branch: str, message: str, files: list[str] | No
         before = _commit_ref(path, "HEAD")
         if expected_head is not None:
             _check_commit_baseline(path, branch, expected_head, before, files, env, if_changed)
-        unmerged = push_conflict.unresolved(path, branch)
+        worktree = git(path, "rev-parse", "--show-toplevel").rstrip("\r\n")
+        unmerged = push_conflict.unresolved(path, branch, worktree=worktree)
         if unmerged:
             sample = commit_guard._format_conflict_sample([u["path"] for u in unmerged], unmerged)
             raise HubError(f"工作树仍有未解决的合并冲突（{sample}），请先处理后再提交。",
@@ -2637,112 +2688,6 @@ def open_in(path: str, target: str, file: str | None = None, line: int | None = 
 
 # ------------------------------------------------------------------ checks
 
-ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
-PROBLEM_PATTERNS = [
-    # Python traceback frame:  File "x.py", line 3, in <module>
-    re.compile(r'File "(?P<file>[^"]+)", line (?P<line>\d{1,9})'),
-    # tsc / msbuild:  src/a.ts(3,5): error TS2322: ...
-    re.compile(r"^(?:\d{1,9}>)?(?P<file>.+?\.\w+)\((?P<line>\d{1,9})(?:,(?P<col>\d{1,9}))?\):\s*(?P<sev>error|warning)\s*(?P<msg>.*)$", re.I),
-    # gcc / eslint-unix / kotlinc / ruff:  file:line:col: message
-    re.compile(r"^(?:e: |w: )?(?P<file>(?:[A-Za-z]:)?[^:]+?\.\w+):(?P<line>\d{1,9}):(?:(?P<col>\d{1,9}):?)?\s*(?P<msg>.+)$"),
-]
-ERROR_HINT = re.compile(r"(error|exception|traceback|failed|fatal|错误|ERR!|cannot find|not found|undefined)", re.I)
-CLEAN_SUMMARY = re.compile(r"\b(?:0|no)\s+(?:errors?|exceptions?|failures?|failed)\b", re.I)
-
-
-class _LogDiagnostics:
-    """Parse a stream once, carrying traceback frames between output lines."""
-    LIMIT = 512
-
-    def __init__(self, root: str):
-        self.root = root
-        self.frame = None
-        self.items = {}
-        self.warning_keys = []
-        self.omitted = 0
-        self.version = 0
-        self.has_error = False
-
-    def feed(self, line: str) -> None:
-        s = line.strip()
-        if s.startswith("Traceback (most recent call last)"):
-            self.frame = None
-            return
-        js = re.fullmatch(r"(.+\.(?:mjs|cjs|js)):(\d{1,9})", s, re.I)
-        if js:
-            path = js[1]
-            if path.startswith("file://"):
-                try:
-                    url = urlsplit(path)
-                    path = url2pathname(url.path) if url.netloc in ("", "localhost") else ""
-                except (ValueError, OSError):
-                    path = ""
-            file = _rel(path, self.root) if path else None
-            self.frame = (file, int(js[2])) if file else None
-            return
-        for pat in PROBLEM_PATTERNS:
-            m = pat.search(s)
-            if not m:
-                continue
-            gd = m.groupdict()
-            file = _rel(gd["file"], self.root)
-            if file is None:
-                return
-            if pat is PROBLEM_PATTERNS[0]:
-                self.frame = (file, int(gd["line"]))
-                return
-            msg = gd["msg"].strip()
-            if re.match(r"(?:note|info|help|remark)\s*:", msg, re.I):
-                return
-            sev = (gd.get("sev") or ("warning" if s.startswith("w: ") or re.match(r"warn", msg, re.I) else "error")).lower()
-            row, col = int(gd["line"]), int(gd.get("col") or 1)
-            break
-        else:
-            if not self.frame or not re.match(r"^(?:[\w.]*Error|[\w.]*Exception|KeyboardInterrupt|SystemExit)\b", s):
-                return
-            file, row = self.frame
-            self.frame = None
-            msg, sev, col = s, "error", 1
-        if sev == "error":
-            self.has_error = True
-        key = (file, row, col, sev, msg if len(msg) <= 1024 else hashlib.sha256(msg.encode()).digest())
-        if key in self.items:
-            return
-        if len(self.items) >= self.LIMIT:
-            self.omitted += 1
-            if sev != "error" or not self.warning_keys:
-                return
-            del self.items[self.warning_keys.pop()]
-        if sev == "warning":
-            self.warning_keys.append(key)
-        if len(msg) > 1024:
-            msg = msg[:768] + " …（诊断已截断）… " + msg[-224:]
-        self.items[key] = {"file": file, "line": row, "col": col, "severity": sev,
-                           "message": msg, "source": "run"}
-        self.version += 1
-
-
-def parse_problems(text: str, root: str) -> list[dict]:
-    diagnostics = _LogDiagnostics(root)
-    for line in text.splitlines():
-        diagnostics.feed(ANSI.sub("", line))
-    return list(diagnostics.items.values())
-
-
-def _rel(file: str, root: str) -> str | None:
-    f = file.replace("\\", "/")
-    if os.path.isabs(file):
-        try:
-            rel = os.path.relpath(file, root).replace("\\", "/")
-            if WIN and rel.startswith("../") and ("~" in file or "~" in root) and not f.startswith("//"):
-                rel = os.path.relpath(os.path.realpath(file), os.path.realpath(root)).replace("\\", "/")
-        except ValueError:
-            return None
-        f = rel
-    f = os.path.normpath(f).replace("\\", "/")
-    return None if f == ".." or f.startswith("../") else f
-
-
 def _dedupe(probs: list[dict]) -> list[dict]:
     seen, out = set(), []
     for p in probs:
@@ -2908,11 +2853,6 @@ def full_check(proj: dict, with_command: bool = True) -> dict:
             "output": output[-20000:], "ok": ok, "note": note.strip(), "commandRan": ran_check}
 
 
-def _child_env() -> dict:
-    return {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8", "FORCE_COLOR": "0",
-            "NO_COLOR": "1"}
-
-
 # ----------------------------------------------------------------- watcher
 
 class Watcher:
@@ -3005,168 +2945,3 @@ class Watcher:
                 with self._lock:
                     self.state = f"error: {e}"
             self._stop.wait(delay)
-
-
-# ------------------------------------------------------------------ runner
-
-class Run:
-    """A long-running command with captured output (stdout+stderr merged)."""
-
-    def __init__(self, proj: dict, command: str):
-        self.id = uuid.uuid4().hex
-        self.proj_id = proj["id"]
-        self.root = proj["path"]
-        self.command = command
-        self.lines: list[dict] = []
-        self.log_chars = 0
-        self.first_line = 0
-        self.diagnostics = _LogDiagnostics(self.root)
-        self.stopped = False
-        self.finished = threading.Event()
-        self.started = time.time()
-        self.ended: float | None = None
-        self.code: int | None = None
-        self._lock = threading.Lock()
-        try:
-            self.proc = subprocess.Popen(command, shell=True, cwd=self.root, stdout=subprocess.PIPE,
-                                         stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                         env=_child_env(), creationflags=NO_WINDOW, start_new_session=not WIN)
-        except OSError as exc:
-            raise HubError(f"无法在项目目录 {self.root} 启动命令：{exc}") from exc
-        self._eof = threading.Event()
-        threading.Thread(target=self._pump, daemon=True).start()
-        threading.Thread(target=self._wait_exit, daemon=True).start()
-
-    # After the command exits, wait this long for the remaining output before calling it finished.
-    # A background child (``start /b``, a daemonised server) can keep the pipe open indefinitely;
-    # its later output is still collected, but it must not keep the run "running" or block Stop.
-    LOG_GRACE = 2.0
-
-    def _wait_exit(self) -> None:
-        code = self.proc.wait()
-        self._eof.wait(self.LOG_GRACE)
-        with self._lock:
-            self.code = code
-            self.ended = time.time()
-            self.finished.set()
-
-    def _pump(self) -> None:
-        assert self.proc.stdout
-        stream = self.proc.stdout
-        for raw in iter(lambda: stream.readline(16384), b""):
-            clipped = len(raw) == 16384 and not raw.endswith(b"\n")
-            for enc in ("utf-8", "gbk"):
-                try:
-                    text = raw.decode(enc)
-                    break
-                except UnicodeDecodeError:
-                    continue
-            else:
-                text = raw.decode("utf-8", "replace")
-            text = ANSI.sub("", text.rstrip("\r\n"))
-            if clipped:
-                text += " …（单行输出已截断）"
-            with self._lock:
-                self.lines.append({"t": text, "err": bool(ERROR_HINT.search(CLEAN_SUMMARY.sub("", text)))})
-                self.log_chars += len(text)
-                self.diagnostics.feed(text)
-                if len(self.lines) > 20000 or self.log_chars > 4_000_000:
-                    drop = max(1, len(self.lines) // 4)
-                    self.log_chars -= sum(len(line["t"]) for line in self.lines[:drop])
-                    del self.lines[:drop]
-                    self.first_line += drop
-            # Publish the bounded prefix immediately, even if the tool waits before
-            # terminating a long progress line. Keep one cursor position per line.
-            if clipped:
-                while chunk := stream.readline(16384):
-                    if chunk.endswith(b"\n"):
-                        break
-        self.proc.stdout.close()
-        self._eof.set()
-
-    def stop(self) -> None:
-        if self.finished.is_set():
-            return
-        if WIN:
-            if self.proc.poll() is None:
-                with self._lock:
-                    result = subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.proc.pid)],
-                                            capture_output=True, creationflags=NO_WINDOW)
-                    self.stopped = result.returncode == 0
-                    if not self.stopped and self.proc.poll() is None:
-                        raise HubError("停止进程失败，请重试")
-        else:
-            with self._lock:
-                try:
-                    os.killpg(self.proc.pid, signal.SIGTERM)
-                    self.stopped = True
-                except ProcessLookupError:
-                    pass
-            if not self.finished.wait(1):
-                try:
-                    os.killpg(self.proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-        if not self.finished.wait(5):
-            raise HubError("仍在等待进程结束和日志收齐，请稍后重试")
-
-    @property
-    def running(self) -> bool:
-        return not self.finished.is_set()
-
-    def output(self, start: int = 0, *, tail: int | None = None, known_problems: int | None = None) -> dict:
-        with self._lock:
-            total = self.first_line + len(self.lines)
-            start = min(max(self.first_line, start), total)
-            if tail is not None:
-                # The desktop console follows the most recent output after a burst.
-                # Bound both the number of DOM rows and a batch of unusually long lines.
-                lower = max(start, total - tail)
-                chars = 0
-                start = total
-                while start > lower:
-                    size = len(self.lines[start - self.first_line - 1]["t"])
-                    if chars + size > 96 * 1024:
-                        break
-                    chars += size
-                    start -= 1
-            lines = self.lines[start - self.first_line:]
-            running, code, ended, stopped = self.running, self.code, self.ended, self.stopped
-            exit_problem = bool(code) and not stopped and not self.diagnostics.has_error
-            version = 2 * self.diagnostics.version + int(exit_problem)
-            problems = None if known_problems == version else list(self.diagnostics.items.values())
-            omitted = self.diagnostics.omitted
-            failed = bool(code) or self.diagnostics.has_error
-        if problems is not None and exit_problem:
-            problems.append({"file": "", "line": 0, "col": 0, "severity": "error",
-                             "message": f"进程退出码 {code}，详见运行输出", "source": "run"})
-        state = "running" if running else "stopped" if stopped else "failed" if failed else "completed"
-        return {"id": self.id, "command": self.command, "running": running, "code": code, "state": state,
-                "started": self.started, "ended": ended, "stopped": stopped, "lines": lines,
-                "from": start, "next": total, "problemsVersion": version, "omittedProblems": omitted,
-                **({"problems": problems} if problems is not None else {})}
-
-
-def run_once(proj: dict, command: str | None = None, timeout: float = 30) -> dict:
-    """Run a command for at most ``timeout`` seconds and report output + problems.
-
-    Long-running servers are fine: if still alive at the timeout and no error was seen, the
-    result reports ``alive: true`` and the process is stopped.
-    """
-    cmd = command or proj.get("run")
-    if not cmd:
-        raise HubError("项目没有配置运行命令，用 --cmd 指定")
-    if not math.isfinite(timeout) or timeout < 0 or timeout > threading.TIMEOUT_MAX:
-        raise HubError("观察时限须为有效的非负秒数。")
-    r = Run(proj, cmd)
-    try:
-        alive = not r.finished.wait(timeout)
-    finally:
-        if r.running:
-            r.stop()
-    out = r.output()
-    out["alive"] = alive
-    if alive:
-        out["state"] = "timeout"
-    out["ok"] = (alive or out["code"] == 0) and not any(p["severity"] == "error" for p in out["problems"])
-    return out

@@ -8,8 +8,8 @@ from pathlib import Path
 from . import core, push_preview
 
 
-def unresolved(path, branch):
-    worktree = core._checked_out_branches(path).get(branch)
+def unresolved(path, branch, *, worktree=None):
+    worktree = worktree or core._checked_out_branches(path).get(branch)
     if not worktree or not Path(worktree).is_dir():
         return []
     names = core.git(worktree, "diff", "--no-ext-diff", "--name-only", "-z", "--diff-filter=U", "--")

@@ -1,12 +1,11 @@
 """Recover one logical Agent commit across processes, worktrees and Hub data directories."""
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 import subprocess
 
-from . import core
+from . import commit_guard, core
+from .commit_journal import RequestJournal as _Journal, uncertain
 
 
 def validate(request_id):
@@ -15,94 +14,10 @@ def validate(request_id):
                             code="invalid_commit_request_id", committed=False)
 
 
-def uncertain(request_id, **details):
-    return core.HubError("提交结果待核实。恢复连接后，请使用同一 requestId 和原参数重试。",
-                         code="commit_outcome_unknown", committed=None, requestId=request_id,
-                         retryWithSameRequestId=True, **details)
-
-
-def _encode(obj):
-    return json.dumps(obj, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
-
-
-class _Journal:
-    def __init__(self, path, request_id, intent):
-        self.path = path
-        self.request_id = request_id
-        self.fingerprint = hashlib.sha256(_encode(intent).encode()).hexdigest()
-        key = hashlib.sha256(request_id.encode()).hexdigest()
-        self.ref = "refs/project-hub/commit-requests/" + key[:2] + "/" + key[2:]
-        self.oid = None
-
-    def read(self):
-        entry = core.git(self.path, "for-each-ref", "--format=%(objectname) %(refname)", self.ref).strip()
-        if not entry:
-            return {}
-        oid, _, name = entry.partition(" ")
-        if name != self.ref:
-            raise uncertain(self.request_id)
-        try:
-            contents = core.git(self.path, "cat-file", "-p", oid)
-            header = ""
-            if contents.startswith("object "):  # Annotated tag keeping an unconfirmed candidate reachable.
-                header, _, contents = contents.partition("\n\n")
-            state = json.loads(contents)
-            if state["version"] != 1 or state["phase"] not in ("ready", "publishing", "published", "done"):
-                raise ValueError("unknown commit receipt format")
-            if state["phase"] in ("publishing", "published") and not isinstance(state.get("recovery"), dict):
-                raise ValueError("missing publication evidence")
-            if state["phase"] == "done" and not isinstance(state.get("result"), dict):
-                raise ValueError("missing commit result")
-            if header:
-                published = state.get("publishedOid")
-                target = published or state["recovery"]["candidateSha"]
-                kind = "tag" if published else "commit"
-                if not header.startswith(f"object {target}\ntype {kind}\n"):
-                    raise ValueError("receipt target differs from its recorded object")
-            if state["fingerprint"] != self.fingerprint:
-                raise core.HubError("此 requestId 已绑定另一组提交参数，请核对原请求。",
-                                    code="commit_request_mismatch", requestId=self.request_id)
-        except (ValueError, TypeError, KeyError) as exc:
-            raise uncertain(self.request_id) from exc
-        self.oid = oid
-        return state
-
-    def blob(self, phase, **fields):
-        record = {"version": 1, "fingerprint": self.fingerprint, "phase": phase, **fields}
-        candidate = fields.get("recovery", {}).get("candidateSha")
-        if candidate:
-            # Git GC does not traverse SHA strings inside JSON blobs. A pending
-            # tag keeps the captured commit (and its original files) reachable.
-            published = fields.get("publishedOid")
-            target, kind = (published, "tag") if published else (candidate, "commit")
-            tag = (f"object {target}\ntype {kind}\ntag project-hub-request\n"
-                   "tagger Project Hub <hub@localhost> 1 +0000\n\n" + _encode(record) + "\n")
-            return core.git(self.path, "mktag", input=tag).strip()
-        return core.git(self.path, "hash-object", "-w", "--stdin", input=_encode(record)).strip()
-
-    def prepared(self, proof, published=None):
-        if proof.get("candidateSha"):
-            return {"receiptRef": self.ref, "pendingOid": self.oid,
-                    "doneOid": published or self.blob("published", recovery=proof)}
-
-    def save(self, phase, **fields):
-        oid = self.blob(phase, **fields)
-        # A disconnected client may lose its shared lock. Atomically compare the
-        # receipt ref too, so a late writer cannot reset another client's result.
-        core._begin_repository_mutation()
-        result = core._run_git(self.path, "update-ref", "--no-deref", self.ref, oid, self.oid or "0" * len(oid))
-        if result.returncode:
-            locked = core._git_lock_error(result.stderr, requestId=self.request_id)
-            if locked:
-                raise locked
-            raise uncertain(self.request_id)
-        self.oid = oid
-
-
 def _finish_confirmed(journal, recovery, result, reply):
     """The native commit already returned its SHA. No branch writes are allowed here."""
     try:
-        journal.save("done", result=result)
+        journal.save("done", result=result, recovery=recovery)
         return
     except (OSError, subprocess.SubprocessError, core.HubError) as exc:
         try:
@@ -120,6 +35,73 @@ def _finish_confirmed(journal, recovery, result, reply):
         reply["requestReceiptError"] = {"message": str(exc), **getattr(exc, "details", {})}
 
 
+def _resume_after_advance(path, journal, proof, files, tip):
+    """Transplant only a proven unpublished, immutable delta. Never read current draft files."""
+    before, sha = proof["beforeSha"], proof["candidateSha"]
+    generation = commit_guard.advanced_generation(path, proof, tip)
+    if commit_guard.is_ancestor(path, proof["branch"], sha, tip):
+        return core._recovered_commit(proof, sha), proof
+    try:
+        conflicts = commit_guard.changed_files(path, before, tip, files, branch=proof["branch"], include_history=True)
+    except (OSError, core.HubError) as exc:
+        limit = isinstance(exc, core.HubError) and exc.details.get("reason") == "history_verification_limit"
+        error = core._prepared_conflict(proof, "history_verification_limit" if limit else "target_unreadable", tip)
+        error.details["detail"] = str(exc)
+        raise error from exc
+    if conflicts:
+        error = core._prepared_conflict(proof, "overlapping_files", tip)
+        error.details.update(conflictingFiles=conflicts, **commit_guard.conflict_details(path, before, tip, conflicts))
+        raise error
+    if core._commit_checkout(path, proof["branch"]):
+        raise core._prepared_conflict(proof, "branch_checked_out", tip)
+    raw = core._run_git(path, "cat-file", "commit", sha)
+    header, separator, message = raw.stdout.partition(b"\n\n")
+    lines = header.split(b"\n")
+    if (raw.returncode or not separator or len(lines) != 4 or not lines[0].startswith(b"tree ") or
+            lines[1] != b"parent " + before.encode() or not lines[2].startswith(b"author ") or
+            not lines[3].startswith(b"committer ")):
+        # In particular, changing a signed commit's parent would invalidate its signature.
+        raise core._prepared_conflict(proof, "invalid_recovery", tip)
+    merged = core._run_git(path, "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z",
+                           "--merge-base=" + before, tip, sha)
+    if merged.returncode:
+        error = core._prepared_conflict(proof, "target_changed" if merged.returncode == 1 else "target_unreadable", tip)
+        error.details["detail"] = merged.stderr.decode("utf-8", "replace").strip() or f"git merge-tree 退出码 {merged.returncode}"
+        raise error
+    tree = merged.stdout.split(b"\0", 1)[0].strip()
+    diff = ("diff-tree", "--raw", "--no-abbrev", "--no-renames", "--no-relative", "-r", "-z")
+    original_delta = commit_guard.run_check(path, proof["branch"], before, tip, *diff, before, sha, "--").stdout
+    replay_delta = commit_guard.run_check(path, proof["branch"], before, tip, *diff, tip, tree.decode("ascii"), "--").stdout
+    if original_delta != replay_delta:
+        error = core._prepared_conflict(proof, "target_changed", tip)
+        error.details["detail"] = "将原快照放到新分支头后，实际文件差异与原候选不一致。"
+        raise error
+    content = b"\n".join([b"tree " + tree, b"parent " + tip.encode(), *lines[2:]]) + separator + message
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError:
+        raise core._prepared_conflict(proof, "invalid_recovery", tip) from None
+    new_sha = core.git(path, "hash-object", "-w", "-t", "commit", "--stdin", input=text).strip()
+    updated = {**proof, "beforeSha": tip, "candidateSha": new_sha, "refGeneration": generation, "created": False,
+               "originalCandidateSha": proof.get("originalCandidateSha", sha)}
+    receipt = journal.replace_candidate(proof, updated)
+    try:
+        result = core.reconcile_commit(path, updated, receipt=receipt)
+    except core.HubError as exc:
+        latest = exc.details.get("actualHead")
+        if exc.details.get("reason") != "target_changed" or not latest:
+            raise
+        # A native writer advanced again after the new candidate was recorded.
+        # Leave that candidate pending and distinguish a proven advance from a reset.
+        commit_guard.advanced_generation(path, updated, latest)
+        hint = "准备补交后分支再次向前推进。候选已保留，请用原编号和原参数重新核对。"
+        raise core.HubError(hint, code="commit_outcome_unknown", reason="target_advanced_again", committed=None,
+                            retryable=True, requiresReview=False, branch=proof["branch"], candidateSha=new_sha,
+                            originalCandidateSha=updated["originalCandidateSha"], expectedHead=tip, actualHead=latest,
+                            hint=hint) from exc
+    return result, updated
+
+
 def run(path, request_id, intent, submit, *, after_unlock=None, receipt_path=None):
     try:
         # A shared journal also covers sibling projects. The same relative path
@@ -128,39 +110,46 @@ def run(path, request_id, intent, submit, *, after_unlock=None, receipt_path=Non
         if prefix:
             intent = {**intent, "projectPrefix": prefix}
         journal = _Journal(receipt_path or path, request_id, intent)
-        record = journal.read()
+        record = journal.read(restore_blocked=True)
+        if getattr(core._git_extra, "admit_network_write", None):
+            core._git_extra.pending_network_recovery = record.get("recovery")
     except (OSError, subprocess.SubprocessError, core.HubError) as exc:
         if isinstance(exc, core.HubError) and exc.details.get("code") in ("commit_request_mismatch", "commit_outcome_unknown"):
             raise
         raise uncertain(request_id) from exc
     if record.get("phase") == "done":
-        return {**record["result"], "requestId": request_id, "replayed": True}
+        result = record["result"]
+        if getattr(core._git_extra, "admit_network_write", None) and result.get("sha") and result.get("branch"):
+            # Older checked-out receipts retained the SHA but no recovery token.
+            branch = result["branch"]
+            proof = record.get("recovery") or {"ref": "refs/heads/" + branch, "branch": branch,
+                                               "beforeSha": None, "candidateSha": result["sha"]}
+            core._verify_historical_receipt(path, proof, result["sha"], None)
+        return {**result, "requestId": request_id, "replayed": True}
     recovery = record.get("recovery")
     prepared = None
 
     def before_publish(proof):
         nonlocal recovery, prepared
-        # Prepare immutable objects before admission. The pending tag keeps the
-        # published tag and its candidate reachable across out-of-band Git GC.
-        candidate = bool(proof.get("candidateSha"))
-        fields = {"publishedOid": journal.blob("published", recovery=proof)} if candidate else {}
-        journal.save("publishing", recovery=proof, resumeCandidate=candidate, **fields)
+        prepared = journal.start_publication(proof)
         recovery = proof
-        prepared = journal.prepared(proof, fields.get("publishedOid"))
         return prepared
 
     try:
-        if record.get("phase") in ("publishing", "published"):
-            if record.get("resumeCandidate"):
-                prepared = journal.prepared(recovery, record.get("publishedOid"))
-            # A captured commit object can finish its original guarded ref
-            # transaction. Never rebuild a commit from the worktree on this path.
-            result = core.reconcile_commit(path, recovery, receipt=prepared)
-        else:
-            try:
+        resuming = record.get("phase") in ("publishing", "published")
+        try:
+            if resuming:
+                if record.get("resumeCandidate"):
+                    prepared = journal.prepared(recovery, record.get("publishedOid"))
+                result = core.reconcile_commit(path, recovery, receipt=prepared)
+            else:
                 result = submit(before_publish)
-            except core.HubError as exc:
-                if recovery is not None and exc.details.get("committed") is False:
+        except core.HubError as exc:
+            if (prepared and intent.get("files") and recovery["beforeSha"] and
+                    exc.details.get("reason") == "target_changed" and exc.details.get("actualHead")):
+                result, recovery = _resume_after_advance(path, journal, recovery, intent["files"], exc.details["actualHead"])
+            else:
+                if not resuming and recovery is not None and exc.details.get("committed") is False:
                     journal.save("ready")
                     recovery = None
                 raise
