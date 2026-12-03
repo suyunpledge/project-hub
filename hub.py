@@ -27,12 +27,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+
+_ROOT = os.path.dirname(os.path.abspath(__file__))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
 
 from hub import board, core, push_conflict, push_review
 
-if sys.stdout:
+if sys.stdout and hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if sys.stderr and hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 
 def out(obj, as_json: bool, text: str | None = None) -> None:
@@ -276,13 +283,18 @@ def main(argv: list[str] | None = None) -> int:
             remotes = core.git(p["path"], "remote").splitlines() if git else []
             targets = core.remote_targets(p["path"], remotes)
             destinations = "；".join(f"{name} → {', '.join(urls)}" for name, urls in targets.items())
+            notes = board.recent(p, limit=5)
             res = {**p, "tags": p.get("tags", []), "remotes": remotes, "remoteTargets": targets,
                    "kinds": core.detect(p["path"])["kinds"], "readme": core.readme_head(p["path"]),
-                   "recent": [c["subject"] for c in core.git_log(p["path"], n=5)] if git else []}
+                   "recent": [c["subject"] for c in core.git_log(p["path"], n=5)] if git else [],
+                   "recentBoard": notes, "boardPath": str(board.path_for(p))}
+            board_lines = ("\n最近留言：\n" + "\n".join(
+                f"  [{n.get('branch') or '-'}] {n.get('sha', '')[:10]}  {n.get('goal', '')}"
+                for n in notes) if notes else "")
             out(res, j, f"{p['id']}  [{', '.join(res['kinds'])}]  {p['path']}\n"
                         f"分组：{p['group']}   运行：{p['run'] or '-'}   检查：{p['check'] or '-'}\n"
                         f"标签：{'、'.join(res['tags']) or '-'}   推送地址：{destinations or '-'}\n"
-                        f"最近提交：{'; '.join(res['recent']) or '-'}\n---\n{res['readme'] or '（无 README）'}")
+                        f"最近提交：{'; '.join(res['recent']) or '-'}{board_lines}\n---\n{res['readme'] or '（无 README）'}")
         elif a.cmd == "add":
             p = core.add_project(a.path, a.group, a.name)
             out(p, j, f"已添加 {p['id']} → {p['path']}")
@@ -306,6 +318,9 @@ def main(argv: list[str] | None = None) -> int:
         elif a.cmd == "status":
             p = core.find_project(a.project)
             info = core.git_info(p["path"], change_limit=a.change_limit, change_offset=a.change_offset)
+            notes = board.recent(p, limit=5)
+            info["recentBoard"] = notes
+            info["boardPath"] = str(board.path_for(p))
             if not info["git"]:
                 out(info, j, "不是 git 仓库")
             else:
@@ -314,7 +329,10 @@ def main(argv: list[str] | None = None) -> int:
                     ch = f"共 {info['changeCount']} 项改动，本页显示 {len(info['changes'])} 项。\n" + ch
                 elif not ch:
                     ch = "  （工作区干净）"
-                out(info, j, f"分支 {info['branch']} @ {info['head']}\n{ch}")
+                board_tail = ("\n最近留言：\n" + "\n".join(
+                    f"  [{n.get('branch') or '-'}] {n.get('sha', '')[:10]}  {n.get('goal', '')}"
+                    for n in notes) if notes else "")
+                out(info, j, f"分支 {info['branch']} @ {info['head']}\n{ch}{board_tail}")
         elif a.cmd == "commit":
             p = core.find_project(a.project)
             r = board.commit(p, a.branch, a.message, a.files or None, a.base, a.author, a.allow_empty,

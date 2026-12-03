@@ -350,7 +350,11 @@ class GitHubMcpTests(unittest.TestCase):
         last = mcp_server._call("hub_push", args)
         read["previewId"] = last["previewId"]
         with core.transaction() as reg:
-            reg["pushPreviews"][pid]["attempted"] = True
+            entry = reg["pushPreviews"][pid]
+            snaps = [entry] if "previewId" in entry else list(entry.values())
+            for snap in snaps:
+                if isinstance(snap, dict) and snap.get("previewId") == last["previewId"]:
+                    snap["attempted"] = True
         with self.assertRaises(core.HubError) as err:
             server.api_post(f"/api/projects/{pid}/decline-push", read)
         self.assertEqual(err.exception.details["code"], "push_outcome_unknown")

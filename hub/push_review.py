@@ -33,8 +33,8 @@ def board_goal(project: dict, sha: str) -> dict:
 def _read_once(project: dict, preview_id: str | None = None, *, status_only: bool = False) -> dict:
     pid = project["id"]
     reg = core.load_registry()
-    saved = reg.get("pushPreviews", {}).get(pid)
-    if not saved or (preview_id is not None and saved["previewId"] != preview_id):
+    _, saved = core._find_preview(reg, pid, preview_id)
+    if not saved:
         if preview_id is None:
             return {"project": pid, "status": "empty"}
         for receipt in reversed(reg.get("pushPreviewHistory", {}).get(pid, [])):
@@ -86,7 +86,8 @@ def _start_probe(project, token):
 
     def inspect():
         try:
-            saved = core.load_registry().get("pushPreviews", {}).get(project["id"], {})
+            _, saved = core._find_preview(core.load_registry(), project["id"], token)
+            saved = saved or {}
             error = None
             if saved.get("previewId") == token and not saved.get("attempted") and not saved.get("stale"):
                 error = push_conflict.inspect(project, saved)

@@ -134,10 +134,14 @@ def _call(name: str, a: dict, *, cancelled=None):
         remotes = core.git(p["path"], "remote").split() if isgit else []
         return {**p, "kinds": core.detect(p["path"])["kinds"], "remoteTargets": core.remote_targets(p["path"], remotes),
                 "readme": core.readme_head(p["path"]),
-                "recent": [c["subject"] for c in core.git_log(p["path"], n=5)] if isgit else []}
+                "recent": [c["subject"] for c in core.git_log(p["path"], n=5)] if isgit else [],
+                "recentBoard": board.recent(p, limit=5), "boardPath": str(board.path_for(p))}
     if name == "hub_status":
-        return core.git_info(core.find_project(a["project"])["path"], change_limit=a.get("changeLimit"),
-                             change_offset=a.get("changeOffset", 0))
+        p = core.find_project(a["project"])
+        info = core.git_info(p["path"], change_limit=a.get("changeLimit"), change_offset=a.get("changeOffset", 0))
+        info["recentBoard"] = board.recent(p, limit=5)
+        info["boardPath"] = str(board.path_for(p))
+        return info
     if name == "hub_commit":
         p = core.find_project(a["project"])
         if "expectedHead" in a and a["expectedHead"] is None:
@@ -241,7 +245,7 @@ def handle(msg: dict, session=None, *, cancelled=None) -> dict | None:
                 result = _call(name, args, cancelled=cancelled)
                 if session and session.ready and name == "hub_push":
                     if result.get("dryRun"):
-                        session.watch(result["project"], result["previewId"])
+                        session.watch(result["project"], result["previewId"], result.get("branch", ""))
                     elif result.get("previewId"):
                         session.unwatch(result["project"], result["previewId"])
                 if session and name == "hub_commit" and result.get("committed"):
@@ -334,12 +338,12 @@ class _Session:
 
     def unwatch(self, pid: str, token: str):
         with self.lock:
-            if self.previews.get(pid) == token:
-                del self.previews[pid]
+            for key in [k for k, v in self.previews.items() if v == token]:
+                del self.previews[key]
 
-    def watch(self, pid, token):
+    def watch(self, pid, token, branch=""):
         with self.lock:
-            self.previews[pid] = token
+            self.previews[(pid, branch)] = token
             if self.worker is None:
                 self.worker = threading.Thread(target=self._monitor, daemon=True)
                 self.worker.start()
@@ -348,20 +352,22 @@ class _Session:
         while not self.stop.wait(5):
             with self.lock:
                 watches = list(self.previews.items())
-            for pid, token in watches:
+            for key, token in watches:
                 if self.stop.is_set():
                     return
+                pid = key[0] if isinstance(key, tuple) else key
                 try:
-                    self.check(pid, token)
+                    self.check(pid, token, key=key)
                 except (core.HubError, OSError, subprocess.TimeoutExpired):
                     continue
 
-    def check(self, pid, token):
+    def check(self, pid, token, *, key=None):
         with self.lock:
             if token in self.executing:
                 return
         reg = core.load_registry()
-        saved = reg.get("pushPreviews", {}).get(pid, {})
+        _, saved = core._find_preview(reg, pid, token)
+        saved = saved or {}
         level, event = "error", None
         if saved.get("previewId") == token and not core.preview_expired(saved):
             project = next((p for p in reg["projects"] if p["id"] == pid), None)
@@ -373,7 +379,8 @@ class _Session:
                 if error.details.get("code") == "preview_stale" and not saved.get("attempted") and not saved.get("stale"):
                     with core._project_push_lock(pid, wait=False):
                         core._invalidate_preview(pid, token, error)
-                latest = core.load_registry().get("pushPreviews", {}).get(pid, {})
+                _, latest = core._find_preview(core.load_registry(), pid, token)
+                latest = latest or {}
                 if (latest.get("previewId") != token or core.preview_expired(latest)
                         or latest.get("attempted") != saved.get("attempted") or latest.get("delivery") != saved.get("delivery")):
                     return
@@ -399,9 +406,10 @@ class _Session:
                                 f"{receipt['remote']}/{receipt['target']} @ {receipt['sha'][:12]}）"),
                 }
         with self.lock:
-            if self.previews.get(pid) != token or token in self.executing:
+            watch_key = key if key is not None else next((k for k, v in self.previews.items() if v == token), None)
+            if watch_key is None or self.previews.get(watch_key) != token or token in self.executing:
                 return
-            del self.previews[pid]
+            del self.previews[watch_key]
         if event:
             self.notify(level, event)
 

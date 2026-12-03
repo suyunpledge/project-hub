@@ -25,6 +25,77 @@ def path_for(project):
     return core.DATA_DIR / "boards" / digest / "留言板.jsonl"
 
 
+def _sibling_projects(project):
+    """Return other registered linked worktrees sharing the same Git common dir."""
+    cd = project.get("gitCommonDir")
+    if not cd and not project.get("networkWorktree") and os.path.isdir(project.get("path", "")):
+        cd = core.git_common_dir(project["path"])
+    if not cd:
+        return []
+    siblings = []
+    try:
+        projects = core.load_catalog().get("projects", [])
+    except (OSError, ValueError, core.HubError):
+        return []
+    for other in projects:
+        if other.get("id") == project.get("id"):
+            continue
+        other_cd = other.get("gitCommonDir")
+        if not other_cd and not other.get("networkWorktree") and os.path.isdir(other.get("path", "")):
+            other_cd = core.git_common_dir(other["path"])
+        if other_cd == cd:
+            siblings.append(other)
+    return siblings
+
+
+def _read_entries_only(project):
+    path = path_for(project)
+    if not path.is_file() or path.stat().st_size == 0:
+        return []
+    with file_lock(path), _index(path) as db, path.open("rb") as stream:
+        if db is None:
+            return [json.loads(line) for line in deque(stream, maxlen=20) if line.strip()]
+        rows = db.execute("SELECT pos FROM notes ORDER BY pos DESC LIMIT 20").fetchall()
+        return [_read_at(stream, pos) for pos, in reversed(rows)]
+
+
+def _merge_sibling_entries(project, entries, *, limit=20):
+    siblings = _sibling_projects(project)
+    if not siblings:
+        return entries
+    by_sha = {}
+    ordered = []
+    for item in entries:
+        if isinstance(item, dict) and item.get("sha"):
+            by_sha[item["sha"]] = item
+        ordered.append(item)
+    for other in siblings:
+        try:
+            for item in _read_entries_only(other):
+                if not isinstance(item, dict):
+                    continue
+                sha = item.get("sha")
+                if sha and sha in by_sha:
+                    continue
+                if sha:
+                    by_sha[sha] = item
+                ordered.append(item)
+        except (OSError, ValueError, sqlite3.Error, core.HubError):
+            continue
+    ordered.sort(key=lambda e: e.get("time", "") if isinstance(e, dict) else "")
+    return ordered[-limit:]
+
+
+def recent(project, limit=5):
+    """Best-effort read of the latest board entries (newest first, including linked worktrees)."""
+    try:
+        entries = _read_entries_only(project)
+        merged = _merge_sibling_entries(project, entries, limit=20)
+        return list(reversed(merged))[:limit]
+    except (OSError, ValueError, sqlite3.Error, core.HubError):
+        return []
+
+
 def ensure(project):
     path = path_for(project)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -140,10 +211,11 @@ def read(project):
                     entries = [_read_at(stream, pos) for pos, in reversed(rows)]
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise core.HubError(f"无法读取留言板 {path_for(project)}：{exc}") from exc
+    entries = _merge_sibling_entries(project, entries, limit=20)
     return {"path": str(path), "entries": entries}
 
 
-def find_entry(project, sha):
+def _find_entry_local(project, sha):
     path = path_for(project)
     if not path.is_file():
         return None
@@ -160,6 +232,20 @@ def find_entry(project, sha):
                     continue
                 if isinstance(entry, dict) and entry.get("sha") == sha:
                     return entry
+    return None
+
+
+def find_entry(project, sha):
+    found = _find_entry_local(project, sha)
+    if found is not None:
+        return found
+    for other in _sibling_projects(project):
+        try:
+            found = _find_entry_local(other, sha)
+            if found is not None:
+                return found
+        except (OSError, ValueError, sqlite3.Error, core.HubError):
+            continue
     return None
 
 
@@ -295,14 +381,28 @@ def _commit(project, branch, message, files=None, base=None, author=None, allow_
                     "status": "no_changes", "committed": False, "sha": None, "nextPreviewArguments": None,
                     "message": "选定范围没有待提交的改动。"}
     finalizers = []
-    with core._repository_write_lock(project["path"], preserve_checkout=True, expected_root=project.get("networkGitRoot")):
-        if request_id is None:
-            result = submit()
-        else:
-            intent = {"branch": branch or "", "message": message, "files": files, "base": base, "author": author,
-                      "allowEmpty": allow_empty, "goal": goal, "expectedHead": expected_head, "ifChanged": if_changed}
-            result = commit_request.run(project["path"], request_id, intent, submit, after_unlock=finalizers.append,
-                                        receipt_path=project.get("networkGitRoot"))
+    try:
+        with core._repository_write_lock(project["path"], preserve_checkout=True, expected_root=project.get("networkGitRoot")):
+            if request_id is None:
+                result = submit()
+            else:
+                intent = {"branch": branch or "", "message": message, "files": files, "base": base, "author": author,
+                          "allowEmpty": allow_empty, "goal": goal, "expectedHead": expected_head, "ifChanged": if_changed}
+                result = commit_request.run(project["path"], request_id, intent, submit, after_unlock=finalizers.append,
+                                            receipt_path=project.get("networkGitRoot"))
+    except core.HubError as exc:
+        if exc.details.get("code") == "commit_conflict":
+            notes = recent(project, limit=5)
+            if notes:
+                exc.details.setdefault("recentBoard", notes)
+            for item in exc.details.get("conflictingCommits", []):
+                try:
+                    entry = find_entry(project, item["sha"])
+                    if entry and entry.get("goal"):
+                        item["goal"] = entry["goal"]
+                except (OSError, ValueError, sqlite3.Error, core.HubError):
+                    pass
+        raise
     if result.get("status") == "no_changes":
         return {**result, "project": project_ref}
     receipt = {**result, "status": "committed", "committed": True}

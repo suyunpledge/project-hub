@@ -91,9 +91,8 @@ def attach(project, error, preview_id=None):
     d["conflict"] = event
     path = project["path"]
     try:
-        saved = core.load_registry().get("pushPreviews", {}).get(project["id"], {})
-        if not preview_id or saved.get("previewId") != preview_id:
-            saved = {}
+        _, saved = core._find_preview(core.load_registry(), project["id"], preview_id) if preview_id else (None, None)
+        saved = saved or {}
         if code == "unmerged_files":
             event["locations"] = d["locations"]
         elif code == "unexpected_local_sha" or "local_sha" in changes:

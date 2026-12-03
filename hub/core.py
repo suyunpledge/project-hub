@@ -156,12 +156,61 @@ def load_catalog() -> dict:
     return deepcopy(_project_catalog())
 
 
+def _project_previews(reg: dict, pid: str) -> dict[str, dict]:
+    """Return ``{branch: snapshot}`` for ``pid``, transparently handling legacy single-slot entries."""
+    entry = reg.get("pushPreviews", {}).get(pid)
+    if not isinstance(entry, dict) or not entry:
+        return {}
+    if "previewId" in entry and isinstance(entry.get("branch"), str):
+        return {entry["branch"]: entry}
+    return {b: snap for b, snap in entry.items() if isinstance(snap, dict) and "previewId" in snap}
+
+
+def _find_preview(reg: dict, pid: str, preview_id: str | None = None,
+                  branch: str | None = None) -> tuple[str | None, dict | None]:
+    previews = _project_previews(reg, pid)
+    if not previews:
+        return None, None
+    if preview_id is not None:
+        for b, snap in previews.items():
+            if snap.get("previewId") == preview_id:
+                return b, snap
+        return None, None
+    if branch is not None:
+        snap = previews.get(branch)
+        return (branch, snap) if snap else (None, None)
+    active = [(b, s) for b, s in previews.items() if not preview_expired(s)]
+    pool = active or list(previews.items())
+    return max(pool, key=lambda item: item[1].get("createdAt", 0))
+
+
+def _store_preview(reg: dict, pid: str, branch: str, snapshot: dict) -> dict | None:
+    """Store ``snapshot`` under ``(pid, branch)`` and return any previous snapshot for that same branch."""
+    all_previews = reg.setdefault("pushPreviews", {})
+    existing = _project_previews(reg, pid)
+    previous = existing.get(branch)
+    existing[branch] = snapshot
+    all_previews[pid] = existing
+    return previous
+
+
+def _delete_preview(reg: dict, pid: str, branch: str) -> None:
+    all_previews = reg.get("pushPreviews", {})
+    existing = _project_previews(reg, pid)
+    existing.pop(branch, None)
+    if existing:
+        all_previews[pid] = existing
+    else:
+        all_previews.pop(pid, None)
+
+
 def active_preview_summary(pid: str, *, warm_only: bool = False) -> dict | None:
     """Return lightweight metadata for an active (non-expired) push preview, if any."""
     with _reg_lock:
         if not warm_only:
             _project_catalog()
-        return _preview_summary(pid, _catalog_previews.get(pid))
+        _, saved = _find_preview({"pushPreviews": _catalog_previews}, pid)
+        return _preview_summary(pid, saved)
 
 
 def _preview_summary(pid: str, saved: dict | None) -> dict | None:
@@ -178,8 +227,12 @@ def push_history(pid: str, limit: int = 20) -> dict:
     """Return active preview summary and recent archived push receipts for ``pid``."""
     reg = load_registry()
     history = list(reversed(reg.get("pushPreviewHistory", {}).get(pid, [])))[: max(1, limit)]
-    return {"project": pid, "active": _preview_summary(pid, reg.get("pushPreviews", {}).get(pid)),
-            "history": history}
+    _, latest = _find_preview(reg, pid)
+    active_list = [summary for snap in sorted(_project_previews(reg, pid).values(),
+                                              key=lambda s: s.get("createdAt", 0), reverse=True)
+                   if (summary := _preview_summary(pid, snap))]
+    return {"project": pid, "active": _preview_summary(pid, latest),
+            "activePreviews": active_list, "history": history}
 
 
 def active_hub_url() -> str | None:
@@ -319,6 +372,23 @@ def add_project(path: str, group: str = "default", name: str | None = None) -> d
     return projects[0]
 
 
+def git_common_dir(path: str) -> str | None:
+    """Return the normalized canonical ``--git-common-dir`` for a Git worktree, or ``None``."""
+    try:
+        res = _run_git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        if res.returncode != 0:
+            res = _run_git(path, "rev-parse", "--git-common-dir")
+            if res.returncode != 0:
+                return None
+        raw = res.stdout.decode("utf-8", "replace").strip()
+        if not raw:
+            return None
+        full = raw if os.path.isabs(raw) else os.path.abspath(os.path.join(path, raw))
+        return _path_key(full) if os.path.isdir(full) else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
 def register_projects(paths: list[str], group: str = "default", *, name: str | None = None,
                       group_id: str | None = None) -> tuple[list[dict], list[str]]:
     """Register a selection atomically. Return its projects and the IDs newly added."""
@@ -345,6 +415,10 @@ def register_projects(paths: list[str], group: str = "default", *, name: str | N
                 proj = {"id": _slug(label, ids), "name": label, "path": full, "group": gid,
                         "boardKey": uuid.uuid4().hex,
                         "run": det["run"], "check": det["check"], "preview": det["preview"], "description": ""}
+                if not is_network_worktree(full, resolved=key):
+                    cd = git_common_dir(full)
+                    if cd:
+                        proj["gitCommonDir"] = cd
                 ids.add(proj["id"])
                 known[key] = proj
                 reg["projects"].append(proj)
@@ -841,10 +915,11 @@ def _invalidate_preview(pid: str, token: str, error: HubError) -> None:
     """Called under the project push lock. An attempted delivery still needs reconciliation."""
     from . import push_conflict
     with transaction() as reg:
-        saved = reg.get("pushPreviews", {}).get(pid)
-        if saved and saved["previewId"] == token and not saved.get("attempted") and not saved.get("stale"):
+        branch, saved = _find_preview(reg, pid, token)
+        if saved and branch and not saved.get("attempted") and not saved.get("stale"):
             error.details["conflict"]["message"] = push_conflict.describe(error.details["conflict"])
             saved["stale"] = {"message": str(error), "details": {**error.details, "previewId": token}}
+            _store_preview(reg, pid, branch, saved)
 
 
 def preview_delivery(saved: dict) -> dict | None:
@@ -873,10 +948,11 @@ def decline_preview(pid: str, preview_id: str, note: str) -> dict:
                 raise _destination_error(error, delivery["destinations"])
             raise error
         with transaction() as reg:
-            if reg.get("pushPreviews", {}).get(pid, {}).get("previewId") != preview_id:
+            branch, current_saved = _find_preview(reg, pid, preview_id)
+            if not current_saved or not branch:
                 raise _stale_preview(["preview_id"], {"project": pid, "previewId": preview_id})
             receipt = _record_preview(reg, {**saved, "reviewNote": note.strip()}, "declined")
-            del reg["pushPreviews"][pid]
+            _delete_preview(reg, pid, branch)
     return {"project": pid, **receipt}
 
 
@@ -913,21 +989,21 @@ def preview_expired(saved: dict) -> bool:
     return not saved.get("attempted") and time.time() - saved.get("createdAt", 0) > PREVIEW_TTL
 
 
-def _pending_preview(pid: str, preview_id: str | None) -> dict | None:
+def _pending_preview(pid: str, preview_id: str | None, branch: str | None = None) -> dict | None:
     reg = load_registry()
-    pending = reg.get("pushPreviews", {}).get(pid)
-    if pending and preview_id in (None, pending["previewId"]) and preview_expired(pending):
+    found_branch, pending = _find_preview(reg, pid, preview_id, branch=branch if preview_id is None else None)
+    if pending and found_branch and preview_id in (None, pending["previewId"]) and preview_expired(pending):
         # An action pinned to an archived ID must not expire or otherwise edit its successor.
         with transaction() as reg:
-            pending = reg.get("pushPreviews", {}).get(pid)
-            if pending and preview_id in (None, pending["previewId"]) and preview_expired(pending):
+            found_branch, pending = _find_preview(reg, pid, preview_id, branch=branch if preview_id is None else None)
+            if pending and found_branch and preview_id in (None, pending["previewId"]) and preview_expired(pending):
                 _record_preview(reg, pending, "expired")
-                del reg["pushPreviews"][pid]
+                _delete_preview(reg, pid, found_branch)
                 pending = None
     if preview_id is None:
         if pending:
-            raise HubError("此项目有待推送的预演。请用 --preview-id 传入你自己预演返回的编号。",
-                           code="preview_id_required", project=pid)
+            raise HubError(f"分支 {pending['branch']} 有待推送的预演。请用 --preview-id 传入你自己预演返回的编号。",
+                           code="preview_id_required", project=pid, branch=pending["branch"])
         return None
     if pending and pending["previewId"] == preview_id:
         if stale := pending.get("stale"):
@@ -958,8 +1034,8 @@ def _pending_preview(pid: str, preview_id: str | None) -> dict | None:
 def _set_push_attempt(saved: dict, *, attempted: bool, delivery: dict | None = None) -> None:
     try:
         with transaction() as reg:
-            pending = reg.get("pushPreviews", {}).get(saved["project"])
-            if not pending or pending["previewId"] != saved["previewId"]:
+            branch, pending = _find_preview(reg, saved["project"], saved["previewId"])
+            if not pending or not branch:
                 raise _stale_preview(["preview_id"], saved)
             if attempted:
                 pending["attempted"] = True
@@ -968,6 +1044,7 @@ def _set_push_attempt(saved: dict, *, attempted: bool, delivery: dict | None = N
             else:
                 pending.pop("attempted", None)
                 pending.pop("delivery", None)
+            _store_preview(reg, saved["project"], branch, pending)
     except OSError as exc:
         raise HubError("无法保存本地推送状态，请恢复登记文件的写入权限后用原预演编号重试。",
                        code="push_state_failed", previewId=saved["previewId"]) from exc
@@ -976,11 +1053,11 @@ def _set_push_attempt(saved: dict, *, attempted: bool, delivery: dict | None = N
 def _finish_push(saved: dict, context: dict, *, recovered: bool = False) -> dict:
     try:
         with transaction() as reg:
-            previews = reg.get("pushPreviews", {})
-            if previews.get(saved["project"], {}).get("previewId") != saved["previewId"]:
+            branch, pending = _find_preview(reg, saved["project"], saved["previewId"])
+            if not pending or not branch:
                 raise _stale_preview(["preview_id"], saved)
             receipt = _record_preview(reg, {**saved, **context, "recovered": recovered}, "pushed")
-            del previews[saved["project"]]
+            _delete_preview(reg, saved["project"], branch)
         return receipt
     except OSError as exc:
         raise HubError("远端已达到预演的提交，本地回执保存失败。请用原预演编号重试以补记结果。",
@@ -1318,7 +1395,13 @@ def _push_project_locked(project: dict, branch: str | None, remote: str | None, 
                          agent_push: bool = False, expected_destination: str | None = None) -> dict:
     path = project["path"]
     pid = project["id"]
-    saved = None if dry_run else _pending_preview(pid, preview_id)
+    if dry_run:
+        saved = None
+    elif preview_id is not None:
+        saved = _pending_preview(pid, preview_id)
+    else:
+        effective_branch = branch or git(path, "branch", "--show-current", check=False).strip() or None
+        saved = _pending_preview(pid, None, branch=effective_branch)
     if saved:
         supplied = {"branch": branch, "remote": remote, "target": target}
         changes = [field for field, value in supplied.items() if value is not None and value != saved[field]]
@@ -1405,13 +1488,11 @@ def _push_project_locked(project: dict, branch: str | None, remote: str | None, 
         with transaction() as reg:
             if not any(p["id"] == pid and p["path"] == path for p in reg["projects"]):
                 raise _stale_preview(["preview_id"], context)
-            previews = reg.setdefault("pushPreviews", {})
-            if pid in previews:
-                previous = previews[pid]
+            previous = _store_preview(reg, pid, branch, snapshot)
+            if previous:
                 snapshot["replacesPreviewId"] = previous["previewId"]
                 context["replacesPreviewId"] = previous["previewId"]
                 _record_preview(reg, {**previous, "supersededBy": snapshot["previewId"]}, "superseded")
-            previews[pid] = snapshot
         context.update(
             previewId=snapshot["previewId"],
             remoteTips=snapshot["tips"],
@@ -1616,12 +1697,15 @@ def sync_branch(project: dict, branch: str | None = None, remote: str | None = N
                         mt = _run_git(path, "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z",
                                       f"--merge-base={parent}", tip, c)
                         if mt.returncode == 1:
+                            from . import commit_guard
                             parts = [x for x in mt.stdout.decode("utf-8", "replace").split("\0") if x]
                             conflicts = parts[1:]
+                            loc_info = commit_guard.conflict_details(path, parent, tip, conflicts)
+                            sample = commit_guard._format_conflict_sample(conflicts, loc_info["locations"])
                             raise HubError(
-                                f"变基同步 {branch} 时在提交 {c[:12]} 遇到冲突（{', '.join(conflicts[:8])}），未改动工作区。",
+                                f"变基同步 {branch} 时在提交 {c[:12]} 遇到冲突（{sample}），未改动工作区。",
                                 code="sync_conflict", **base_res, strategy="rebase", failedCommit=c,
-                                localSha=local_sha, remoteSha=remote_sha, conflictingFiles=conflicts,
+                                localSha=local_sha, remoteSha=remote_sha, conflictingFiles=conflicts, **loc_info,
                             )
                         if mt.returncode != 0:
                             raise HubError("内存变基计算失败：" + mt.stderr.decode("utf-8", "replace").strip(),
@@ -1643,12 +1727,15 @@ def sync_branch(project: dict, branch: str | None = None, remote: str | None = N
                     mt = _run_git(path, "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z",
                                   local_sha, remote_sha)
                     if mt.returncode == 1:
+                        from . import commit_guard
                         parts = [x for x in mt.stdout.decode("utf-8", "replace").split("\0") if x]
                         conflicts = parts[1:]
+                        loc_info = commit_guard.conflict_details(path, local_sha, remote_sha, conflicts)
+                        sample = commit_guard._format_conflict_sample(conflicts, loc_info["locations"])
                         raise HubError(
-                            f"合并 {remote}/{target} 到 {branch} 时存在冲突（{', '.join(conflicts[:8])}），未改动工作区。",
+                            f"合并 {remote}/{target} 到 {branch} 时存在冲突（{sample}），未改动工作区。",
                             code="sync_conflict", **base_res, strategy="merge",
-                            localSha=local_sha, remoteSha=remote_sha, conflictingFiles=conflicts,
+                            localSha=local_sha, remoteSha=remote_sha, conflictingFiles=conflicts, **loc_info,
                         )
                     if mt.returncode != 0:
                         raise HubError("内存合并计算失败：" + mt.stderr.decode("utf-8", "replace").strip(),
@@ -2228,9 +2315,11 @@ def _publish_commit_tree(path, branch, tree, parent, existing, message, env, all
         parts = merged.stdout.decode("utf-8", "replace").split("\0")
         if merged.returncode == 1:
             conflicts = [item for item in parts[1:] if item]
-            raise HubError(f"并发提交在 {branch} 上有冲突，请核对这些文件：{'、'.join(conflicts[:8])}。",
+            loc_info = commit_guard.conflict_details(path, parent, actual, conflicts)
+            sample = commit_guard._format_conflict_sample(conflicts, loc_info["locations"])
+            raise HubError(f"并发提交在 {branch} 上有冲突，请核对这些位置：{sample}。",
                            code="commit_conflict", branch=branch, expectedHead=parent, actualHead=actual,
-                           conflictingFiles=conflicts, committed=False)
+                           conflictingFiles=conflicts, **loc_info, committed=False)
         tree, expected_ref, tip = parts[0], actual, actual
     raise HubError(f"分支 {branch} 在提交时被持续更新，请核对分支后重试。", code="commit_ref_changed",
                    branch=branch, actualHead=tip, committed=False, retryable=True)
@@ -2267,9 +2356,17 @@ def commit_to_branch(path: str, branch: str, message: str, files: list[str] | No
             raise HubError("author 格式应为 'Name <email>'")
         env.update(GIT_AUTHOR_NAME=m[1], GIT_AUTHOR_EMAIL=m[2])
     if branch == current:
+        from . import commit_guard, push_conflict
         before = _commit_ref(path, "HEAD")
         if expected_head is not None:
             _check_commit_baseline(path, branch, expected_head, before, files, env, if_changed)
+        unmerged = push_conflict.unresolved(path, branch)
+        if unmerged:
+            sample = commit_guard._format_conflict_sample([u["path"] for u in unmerged], unmerged)
+            raise HubError(f"工作树仍有未解决的合并冲突（{sample}），请先处理后再提交。",
+                           code="unmerged_files", conflictingFiles=[u["path"] for u in unmerged],
+                           locations=unmerged, branch=branch, committed=False)
+        commit_guard.scan_conflict_markers(path, files)
         present, missing = _commit_paths(path, files)
         _begin_repository_mutation()  # The checked-out branch owns the real index.
         if files is None:
@@ -2359,6 +2456,8 @@ def commit_to_branch(path: str, branch: str, message: str, files: list[str] | No
         raise HubError(f"基准不存在：{base}")
     if expected_head is not None:
         _check_commit_baseline(path, branch, expected_head, parent, files, env, if_changed and bool(exists))
+    from . import commit_guard
+    commit_guard.scan_conflict_markers(path, files)
     tree = _working_tree_snapshot(path, parent, files, env)
     return _publish_commit_tree(path, branch, tree, parent, exists, message, env, allow_empty, files,
                                 expected_head, if_changed, before_publish)

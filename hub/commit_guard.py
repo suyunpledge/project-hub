@@ -41,16 +41,161 @@ def check(path, branch, expected, actual, files):
                                expected + "^{commit}", allow_one=True).stdout.strip() != expected.encode("ascii"):
         raise core.HubError("无法核实提交基线或当前分支，请刷新分支状态。", reason="baseline_unavailable", **details)
     if not is_ancestor(path, branch, expected, actual):
+        loc_info = conflict_details(path, expected, actual)
         raise core.HubError("目标分支历史已改变，请重新核对基线和待提交文件。",
-                            reason="history_changed", **details)
+                            reason="history_changed", **loc_info, **details)
     if not files:
+        loc_info = conflict_details(path, expected, actual)
         raise core.HubError("目标分支已有新提交。请核对工作区，或列出本次要提交的文件。",
-                            reason="whole_tree_changed", **details)
+                            reason="whole_tree_changed", **loc_info, **details)
     overlap = changed_files(path, expected, actual, files, branch=branch)
     if overlap:
-        sample = "、".join(overlap[:8])
+        loc_info = conflict_details(path, expected, actual, overlap)
+        sample = _format_conflict_sample(overlap, loc_info["locations"])
         raise core.HubError(f"其他提交已改动本次选中的文件（{sample}）。请核对后再提交。",
-                            reason="overlapping_files", conflictingFiles=overlap, **details)
+                            reason="overlapping_files", conflictingFiles=overlap, **loc_info, **details)
+
+
+def _format_conflict_sample(files, locations):
+    first_line = {}
+    for loc in locations:
+        first_line.setdefault(loc["path"], loc["line"])
+    parts = [f"{name}:{first_line[name]}" if name in first_line else name for name in files[:8]]
+    return "、".join(parts)
+
+
+def conflict_details(path, before, after, files=None):
+    """Best-effort line-level hunk locations and conflicting commits between ``before`` and ``after``."""
+    locations = []
+    commits = []
+    if not before or not after:
+        return {"locations": locations, "conflictingCommits": commits}
+    try:
+        target_files = list(dict.fromkeys(files)) if files else []
+        if not target_files:
+            diff_names = core._run_git(path, "diff", "--name-only", "--no-ext-diff", "--no-renames",
+                                       "--no-relative", "-z", before, after, "--")
+            if diff_names.returncode == 0:
+                target_files = [n for n in diff_names.stdout.decode("utf-8", "replace").split("\0") if n]
+        for file in target_files[:12]:
+            patch_res = core._run_git(
+                path, "-c", "core.bigFileThreshold=512k", "--literal-pathspecs", "diff",
+                "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--unified=0",
+                before, after, "--", file,
+            )
+            if patch_res.returncode != 0:
+                continue
+            patch = patch_res.stdout.decode("utf-8", "replace")
+            for hunk in list(re.finditer(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", patch, re.M))[:8]:
+                removed = hunk[4] == "0"
+                locations.append({
+                    "path": file,
+                    "line": int(hunk[1] if removed else hunk[3]),
+                    "revision": before if removed else after,
+                })
+        log_args = ["log", "--no-show-signature", "--no-patch", "-z", "--max-count=8",
+                    "--format=%H%x00%h%x00%an%x00%s", f"{before}..{after}", "--"]
+        if target_files:
+            log_args.extend(target_files[:12])
+        log_res = core._run_git(path, *log_args)
+        if log_res.returncode == 0:
+            fields = log_res.stdout.decode("utf-8", "replace").split("\0")
+            for i in range(0, len(fields) - 3, 4):
+                sha, short, author, subject = fields[i:i + 4]
+                if sha:
+                    commits.append({"sha": sha, "short": short, "author": author, "subject": subject})
+    except (OSError, subprocess.TimeoutExpired, core.HubError):
+        pass
+    return {"locations": locations, "conflictingCommits": commits}
+
+
+_MARKER_START = re.compile(rb"^<{7,}(?: |\r?$)")
+_MARKER_MID = re.compile(rb"^={7}\r?$")
+_MARKER_END = re.compile(rb"^>{7,}(?: |\r?$)")
+
+
+def scan_conflict_markers(path, files=None):
+    """Reject committing files that still contain unresolved 3-way Git conflict markers."""
+    candidates = []
+    if files is None:
+        st = core._run_git(path, "--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall")
+        if st.returncode == 0:
+            items, _ = core._status_page(st.stdout, limit=200)
+            for item in items:
+                if item["index"] != "D" and item["worktree"] != "D":
+                    candidates.append(item["path"])
+    else:
+        for entry in files:
+            try:
+                full = core.safe_join(path, entry)
+            except core.HubError:
+                continue
+            if os.path.isfile(full):
+                candidates.append(entry)
+            elif os.path.isdir(full):
+                for root, dirs, names in os.walk(full):
+                    dirs[:] = [d for d in dirs if d not in core.SKIP_DIRS]
+                    for name in names:
+                        rel = os.path.relpath(os.path.join(root, name), path).replace("\\", "/")
+                        candidates.append(rel)
+                        if len(candidates) >= 200:
+                            break
+                    if len(candidates) >= 200:
+                        break
+            if len(candidates) >= 200:
+                break
+
+    locations = []
+    conflicting_files = []
+    seen_files = set()
+    for rel in dict.fromkeys(candidates):
+        try:
+            full = core.safe_join(path, rel)
+            if not os.path.isfile(full) or os.path.getsize(full) > core.MAX_READ:
+                continue
+            with open(full, "rb") as stream:
+                head = stream.read(8192)
+                if b"\x00" in head:
+                    continue
+                data = head + stream.read()
+        except (OSError, core.HubError):
+            continue
+        state = 0
+        start_line = 0
+        file_hits = 0
+        for lineno, raw in enumerate(data.splitlines(), 1):
+            if state == 0:
+                if _MARKER_START.match(raw):
+                    state = 1
+                    start_line = lineno
+            elif state == 1:
+                if _MARKER_MID.match(raw):
+                    state = 2
+                elif _MARKER_START.match(raw):
+                    start_line = lineno
+            elif state == 2:
+                if _MARKER_END.match(raw):
+                    norm = rel.replace("\\", "/")
+                    locations.append({"path": norm, "line": start_line})
+                    if norm not in seen_files:
+                        seen_files.add(norm)
+                        conflicting_files.append(norm)
+                    file_hits += 1
+                    state = 0
+                    if file_hits >= 8 or len(locations) >= 50:
+                        break
+        if len(locations) >= 50:
+            break
+
+    if locations:
+        sample = _format_conflict_sample(conflicting_files, locations)
+        raise core.HubError(
+            f"待提交文件包含未解决的合并冲突标记（{sample}），请先处理列出的位置。",
+            code="conflict_markers",
+            conflictingFiles=conflicting_files,
+            locations=locations,
+            committed=False,
+        )
 
 
 def changed_files(path, before, after, files, *, branch=None):
