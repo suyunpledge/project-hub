@@ -1,0 +1,33 @@
+# SWE-agent single-run configuration for catalog tasks with local Ollama.
+agent:
+  model:
+    name: openai/glm4:9b
+    api_base: http://127.0.0.1:11434/v1
+    api_key: ollama
+    max_input_tokens: 16384
+    per_instance_cost_limit: 0
+    total_cost_limit: 0
+    per_instance_call_limit: 12
+    temperature: 0
+    completion_kwargs:
+      timeout: 90
+      max_tokens: 480
+  templates:
+    system_template: >-
+      你正在真实的 SWE-agent 容器中工作。使用已安装的命令完成任务。
+      每轮输出一个 Markdown bash 代码块，包含一条可执行命令。读回确认后执行 submit。
+    instance_template: "{{problem_statement}}"
+    next_step_template: |-
+      {{observation}}
+      如果查找结果已确认任务完成，下一条命令执行 submit 结束本次任务。否则请用一个 bash 代码块执行下一条命令。
+  tools:
+    bundles:
+      - path: tools/submit
+    enable_bash_tool: true
+    parse_function:
+      type: thought_action
+env:
+  deployment:
+    type: docker
+  post_startup_commands:
+    - mkdir -p /tmp/project-hub-catalog && cd /tmp/project-hub-catalog && export ROOT="$PWD" && git init -q

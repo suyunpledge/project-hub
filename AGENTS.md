@@ -274,6 +274,10 @@ python hub.py github create-repo <名称> [--public] [--desc 说明] --json
 
 `python hub.py mcp` 以 MCP 服务器运行（stdio），工具与上面的命令一一对应；`python hub.py mcp-config` 打印注册配置。
 
+本机 Codex 可用 `python hub.py codex-plugin --install` 安装项目整理插件。新会话可以通过 `hub_catalog` 查看已有分组和登记数量，用 `hub_search` 找到项目，再按 `ref` 调用 `hub_organize` 批量归类和增减标签。其他支持 stdio MCP 的客户端也可用 `python hub.py mcp --catalog-only` 接入相同的四个工具。
+
+SWE-agent 的本地 Docker 任务可用 `python hub.py swe-agent --install` 接入。容器用 `project_hub_find` 查找宿主机项目，用 `project_hub_groups` 查看已有分组，再用 `project_hub_organize <ref> <tag|untag|group> <值>` 按用户要求修改。复用查找返回的完整 `id:`，修改后按同一引用查回结果。
+
 推送预演（`push --dry-run`）30 分钟内有效；过期后不再阻挡普通推送，旧编号返回 `preview_stale` + `reason=expired`。
 成功推送后，若本地分支还没有上游，会自动设为推送的目标分支。
 

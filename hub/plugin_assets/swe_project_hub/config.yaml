@@ -1,0 +1,17 @@
+tools:
+  project_hub_find:
+    signature: project_hub_find <query>
+    docstring: Search projects registered on the Windows host by name, path, or exact id. Returns stable refs, host paths, groups and tags. Refine a broad query to see more matches.
+    arguments:
+      - {name: query, type: string, description: Project keywords or an exact id reference, required: true}
+  project_hub_groups:
+    signature: project_hub_groups
+    docstring: List the groups and project counts in the host Project Hub registry.
+    arguments: []
+  project_hub_organize:
+    signature: project_hub_organize <ref> <action> <value>
+    docstring: Update one registered project's tags or group when requested. Select its exact ref using project_hub_find and check its path if names overlap. Use project_hub_find again to verify.
+    arguments:
+      - {name: ref, type: string, description: Exact id reference from project_hub_find, required: true}
+      - {name: action, type: string, enum: [tag, untag, group], description: Add a tag or remove a tag or assign a group, required: true}
+      - {name: value, type: string, description: Tag or group name or group ID, required: true}

@@ -60,13 +60,42 @@ python hub.py install-shortcuts
 
 授权时可分别允许 Agent「新建仓库」和「推送」，新仓库默认私有。
 
-在 Agent 中注册 MCP 服务器（GitHub 对话框里可一键复制）：
+### 让 Codex 自己找到项目
+
+已安装 Codex CLI 时，在本源码目录运行一次 `python hub.py codex-plugin --install`。使用包含此命令的 Windows 安装版时可运行 `hub codex-plugin --install`。插件绑定当前登记库。使用自定义数据目录时，将 `--data <目录>` 放在子命令前。切换登记库或移动插件来源时，先用 `codex plugin marketplace remove project-hub-local` 移除旧来源，再从新位置运行安装命令。
+
+在新的本机 Codex 会话里可以直接说“找出未分组的 Python 项目，先给我分类建议”或“把这两个仓库归到开发工具，并加上工具链标签”。插件提供查找、详情、分组和标签四个工具，分组和标签写入本机 Project Hub 登记库。插件随任务调用。要卸载它，运行 `codex plugin remove project-hub@project-hub-local`。
+
+### 接入本机其他独立 Agent
+
+`python hub.py local-agents` 显示当前用户已检测到的专用配置及路径。运行 `python hub.py local-agents --install` 接入所选登记库，可加 `--json` 获取逐项结果。新开 Agent 会话后，可以直接要求查找项目、给出分类建议或按指定范围改分组和标签。应用有 MCP 刷新入口时也可以直接刷新。
+
+MCP 配置注册本地的 `project-hub-catalog` 服务。使用个人技能目录的 Agent 会读到同名技能，按其中的绝对路径调用 Hub。Revon 的个人技能还需使用其原生 `capabilities trust project-hub-catalog` 启用。遇到同名且内容不同的服务或技能时，命令会报告具体文件供核对。移除接入时，在对应客户端移除同名服务或个人技能。
+
+使用 OpenClaw 系列客户端时，安装器还会把技能加入已有明确技能名单的本机角色，JSON 回执的 `profiles` 会列出这些角色。使用 Docker Agent 时，会检查个人配置目录下以 JSON 语法编写的 Agent 定义，将入口添加到已经运行本地 MCP 工具的 root Agent。
+
+### SWE-agent 与 Windows 登记库
+
+在安装了 SWE-agent 1.x 的 Windows Python 环境中运行 `python hub.py swe-agent --install`，可为本地 Docker Desktop 的 `sweagent run` 和调用该入口的桌面前端接入当前登记库。自定义登记库可在子命令前传入 `--data <目录>`。使用其他解释器安装 SWE-agent 时可指定 `--swe-root <SWE-agent 源码目录>`。运行 `python hub.py swe-agent` 可检查接入状态，`--remove` 可撤销接入。升级 SWE-agent 后可重新检查。
+
+任务开始时，SWE-agent 会把目录工具装入容器。容器通过 `host.docker.internal` 和本次运行专用的凭据访问宿主机服务，Windows 端负责加锁与保存。任务退出后连接失效。查找用 `project_hub_find`，查看分组用 `project_hub_groups`。用户要求修改时，给 `project_hub_organize` 传入查找返回的完整 `id:` 引用、操作（`tag`、`untag` 或 `group`）和值，再查一次即可核对保存结果。搜索返回的项目路径属于 Windows 宿主机。
+
+使用本机 Ollama 的 `glm4:9b` 整理目录时，可在 Project Hub 根目录用以下 PowerShell 命令启动。这个配置通过 Ollama 的本地兼容接口调用模型，并使用 SWE-agent 的文本命令模式。
+
+```powershell
+$catalogConfig = (Resolve-Path .\hub\plugin_assets\swe_catalog_ollama.yaml).Path
+python -m sweagent run --config $catalogConfig --problem_statement.text="查找 Project Hub，告诉我登记的路径和标签"
+```
+
+### 连接完整 MCP 服务
+
+在 Agent 中注册完整 MCP 服务器（GitHub 对话框里可一键复制）：
 
 ```
 hub mcp-config     # 输出带本机实际路径的 Claude Code 命令、Codex 配置和通用 JSON
 ```
 
-MCP 工具：`hub_search` `hub_grep` `hub_overview` `hub_info` `hub_status` `hub_commit` `hub_check`
+MCP 工具：`hub_catalog` `hub_organize` `hub_search` `hub_grep` `hub_overview` `hub_info` `hub_status` `hub_commit` `hub_check`
 `hub_run` `hub_push` `hub_push_review` `hub_sync` `hub_board` `hub_board_record` `github_status` `github_create_repo` `github_publish_project`。
 Agent 提交后可直接用回执中的 `nextPreviewArguments` 预演指定提交。推送遇到分叉时，恢复回执会绑定本地提交、远端、目标分支和推送地址；同步前或重新预演时发现目标已经变化，Hub 会停下来提示核对。
 多个 Agent 同时提交时，Hub 会按 Git 仓库协调写入。Agent 可传 `expectedHead` 和文件列表来保护自己的编辑基线；其他 Agent 只改了不同文件时可继续提交，文件重叠时打回，回执给出冲突文件、行号和对方的提交（含其留言目标）。含未解决冲突标记的文件会被拒收。重复执行可用 `ifChanged` 获取无改动回执。

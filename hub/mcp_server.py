@@ -13,6 +13,7 @@ actions granted there (create repositories / push).
 from __future__ import annotations
 
 import json
+from collections import Counter
 import subprocess
 import sys
 import threading
@@ -56,6 +57,12 @@ TOOLS = [
           {"group": S}, read_only=True),
     _tool("hub_info", "项目详情", "项目配置、类型、标签、远端地址、README 开头和最近提交。",
           {"project": PROJECT}, ["project"], read_only=True),
+    _tool("hub_catalog", "查看登记库与分组", "查看本机 Project Hub 已登记的项目总数、分组及各组数量。",
+          {}, read_only=True),
+    _tool("hub_organize", "整理项目", "批量更改已登记项目的分组和标签。在同一事务中处理，返回实际项目引用。"
+          "group 可用分组 ID 或名称，新名称会创建分组。优先用 hub_search 返回的 ref。",
+          {"projects": {"type": "array", "items": PROJECT, "minItems": 1},
+           "group": S, "addTags": ARR, "removeTags": ARR}, ["projects"]),
     _tool("hub_status", "Git 状态", "当前分支、分支列表和未提交改动。大型项目用 changeLimit 分页，用 nextChangeOffset 继续；changeLimit=0 仅返回计数及分支信息。",
           {"project": PROJECT, "changeLimit": {"type": "integer", "minimum": 0},
            "changeOffset": {"type": "integer", "minimum": 0}}, ["project"], read_only=True),
@@ -121,7 +128,35 @@ TOOLS = [
 ]
 
 
+CATALOG_TOOLS = [tool for tool in TOOLS if tool["name"] in {"hub_catalog", "hub_search", "hub_info", "hub_organize"}]
+CATALOG_INSTRUCTIONS = ("用户想找本机项目或整理仓库时，使用 Project Hub 的登记库。hub_catalog 显示总数和已有分组，"
+                        "hub_search 可按项目、分组、标签或类型查找。同名时核对路径，使用返回的 ref。"
+                        "用户要求执行整理时，hub_organize 可以批量调整分组及标签。")
+
+
+def _strings(values, field):
+    if not isinstance(values, list) or not all(isinstance(value, str) and value.strip() for value in values):
+        raise core.HubError(f"{field} 需要非空字符串组成的数组。", code="invalid_organization")
+    return list(dict.fromkeys(values))
+
+
 def _call(name: str, a: dict, *, cancelled=None):
+    if name == "hub_catalog":
+        catalog = core.load_catalog()
+        counts = Counter(p["group"] for p in catalog["projects"])
+        return {"projectCount": len(catalog["projects"]),
+                "groups": [{**g, "count": counts[g["id"]]} for g in catalog["groups"]]}
+    if name == "hub_organize":
+        refs = _strings(a["projects"], "projects")
+        adds = _strings(a.get("addTags", []), "addTags")
+        removes = _strings(a.get("removeTags", []), "removeTags")
+        group = a.get("group")
+        if "group" in a and (not isinstance(group, str) or not group.strip()):
+            raise core.HubError("group 需要分组 ID 或名称。", code="invalid_organization")
+        if not (adds or removes or group) or ({v.strip().casefold() for v in adds} & {v.strip().casefold() for v in removes}):
+            raise core.HubError("请指定分组或要增减的标签，添加与移除的标签不能重叠。", code="invalid_organization")
+        ids = manage.batch(refs, group=group, add_tags=adds, remove_tags=removes)
+        return {"projects": ["id:" + pid for pid in dict.fromkeys(ids)]}
     if name == "hub_search":
         return search.search_projects(a.get("query", ""), a.get("group"), a.get("tags") or [], a.get("kind"),
                                       bool(a.get("missing")), fuzzy=not a.get("strict", False))
@@ -200,6 +235,8 @@ def _result(payload, is_error=False) -> dict:
 
 def handle(msg: dict, session=None, *, cancelled=None) -> dict | None:
     method, mid = msg.get("method"), msg.get("id")
+    catalog_only = session is not None and session.catalog_only
+    available = CATALOG_TOOLS if catalog_only else TOOLS
     if mid is None:  # notification (initialized, cancelled, …)
         if session and method == "notifications/initialized":
             session.ready = True
@@ -211,8 +248,8 @@ def handle(msg: dict, session=None, *, cancelled=None) -> dict | None:
             wanted = (msg.get("params") or {}).get("protocolVersion")
             return _ok(mid, {"protocolVersion": wanted if wanted in PROTOCOLS else PROTOCOLS[0],
                              "capabilities": {"tools": {"listChanged": False}, "logging": {}}, "serverInfo": SERVER,
-                             "instructions": "管理本机已登记项目：查找、跨项目搜代码、提交到分支、检查/运行、推送；"
-                                             "用户授权后可新建 GitHub 仓库并发布项目。项目引用优先用 hub_search 返回的 ref。"})
+                             "instructions": CATALOG_INSTRUCTIONS if catalog_only else CATALOG_INSTRUCTIONS +
+                                             " 此连接也可提交到分支、检查/运行并按预演推送。"})
         if method == "ping":
             return _ok(mid, {})
         if method == "logging/setLevel":
@@ -223,11 +260,11 @@ def handle(msg: dict, session=None, *, cancelled=None) -> dict | None:
                 session.level = level
             return _ok(mid, {})
         if method == "tools/list":
-            return _ok(mid, {"tools": TOOLS})
+            return _ok(mid, {"tools": available})
         if method == "tools/call":
             params = msg.get("params") or {}
             name, args = params.get("name"), params.get("arguments") or {}
-            if name not in {t["name"] for t in TOOLS}:
+            if name not in {t["name"] for t in available}:
                 return _err(mid, -32602, f"Unknown tool: {name}")
             exec_token = (args.get("previewId") if session and name == "hub_push"
                           and not args.get("dryRun") and isinstance(args.get("previewId"), str) else None)
@@ -270,8 +307,9 @@ _LEVELS = ("debug", "info", "notice", "warning", "error", "critical", "alert", "
 
 
 class _Session:
-    def __init__(self, send):
+    def __init__(self, send, *, catalog_only=False):
         self.send = send
+        self.catalog_only = catalog_only
         self.ready = False
         self.level = "info"
         self.stop = threading.Event()
@@ -288,7 +326,7 @@ class _Session:
 
     def dispatch_wait(self, msg):
         params = msg.get("params")
-        if msg.get("method") != "tools/call" or not isinstance(params, dict) or params.get("name") != "hub_push_review":
+        if self.catalog_only or msg.get("method") != "tools/call" or not isinstance(params, dict) or params.get("name") != "hub_push_review":
             return False
         args = params.get("arguments")
         wait = args.get("waitSeconds") if isinstance(args, dict) else None
@@ -406,7 +444,7 @@ class _Session:
             self.notify(level, event)
 
 
-def serve() -> None:
+def serve(*, catalog_only=False) -> None:
     """Newline-delimited JSON-RPC on stdin/stdout. Logs go to stderr only."""
     stdin = sys.stdin.buffer
     stdout = sys.stdout.buffer
@@ -415,7 +453,7 @@ def serve() -> None:
         with lock:
             stdout.write(json.dumps(data, ensure_ascii=False).encode("utf-8") + b"\n")
             stdout.flush()
-    session = _Session(send)
+    session = _Session(send, catalog_only=catalog_only)
     try:
         _serve_requests(stdin, session)
     finally:

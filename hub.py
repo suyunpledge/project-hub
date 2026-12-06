@@ -211,7 +211,17 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--existing", action="store_true", help="接到 GitHub 上已存在的同名仓库")
     for sub in gs.choices.values():
         sub.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    sp.add_parser("mcp", help="以 MCP 服务器运行（stdio），供 Agent 调用")
+    mcp = sp.add_parser("mcp", help="以 MCP 服务器运行（stdio），供 Agent 调用")
+    mcp.add_argument("--catalog-only", action="store_true", help="仅开放项目发现、分组和标签工具")
+    plugin = sp.add_parser("codex-plugin", help="为当前登记库生成 Codex 项目整理插件")
+    plugin.add_argument("--install", action="store_true", help="通过 Codex CLI 安装并启用到当前用户")
+    agents = sp.add_parser("local-agents", help="检测本机独立 Agent 的项目整理入口")
+    agents.add_argument("--install", action="store_true", help="在已检测到的个人配置中接入当前登记库")
+    swe = sp.add_parser("swe-agent", help="检查 SWE-agent 的本机 Docker 项目整理接入")
+    changes = swe.add_mutually_exclusive_group()
+    changes.add_argument("--install", action="store_true", help="在 SWE-agent 的单任务运行入口启用目录工具")
+    changes.add_argument("--remove", action="store_true", help="移除该入口的 Project Hub 接入")
+    swe.add_argument("--swe-root", help="SWE-agent 源码目录，默认检测当前 Python 环境")
     sp.add_parser("mcp-config", help="打印在 Claude Code / Codex 中注册 MCP 的配置")
     # Keep the documented trailing flag and preserve a global --json before the command.
     for command in sp.choices.values():
@@ -493,7 +503,23 @@ def main(argv: list[str] | None = None) -> int:
                 out(r, j, f"{'已新建并' if r['created'] else '已'}推送 {r['branch']} → {r['url']}")
         elif a.cmd == "mcp":
             from hub import mcp_server
-            mcp_server.serve()
+            mcp_server.serve(catalog_only=a.catalog_only)
+        elif a.cmd == "codex-plugin":
+            from hub import agent_plugin
+            r = agent_plugin.prepare(install=a.install)
+            label = "已启用 Project Hub 插件，请在新会话中查找或整理项目。" if a.install else "已生成本机 Codex 插件。"
+            out(r, j, f"{label}\n{r['marketplacePath']}")
+        elif a.cmd == "swe-agent":
+            from hub.swe_install import setup
+            result = setup(install=a.install, remove=a.remove, root=a.swe_root)
+            out(result, j, f"SWE-agent  {result['status']}  {result['path']}")
+        elif a.cmd == "local-agents":
+            from hub.local_agents import connect
+            rows = connect(install=a.install)
+            out(rows, j, "\n".join(f"{r['agent']}  {r['status']}  {r.get('reason', r['path'])}" for r in rows)
+                or "没有发现支持的独立 Agent 配置。")
+            if any(r["status"] == "skipped" for r in rows):
+                return 2
         elif a.cmd == "mcp-config":
             from hub import mcp_server
             r = mcp_server.config_snippets(sys.executable, str(core.ROOT / "hub.py"))
