@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from hub import core, push_review
+from hub import core, push_conflict, push_review
 
 
 class HookPushUrlTests(unittest.TestCase):
@@ -103,3 +103,46 @@ class HookPushUrlTests(unittest.TestCase):
             self.push(self.token)
         self.check_stale(failure.exception, [self.first, self.second])
         self.assertFalse(marker.exists())
+
+    def test_multi_address_hook_change_stops_before_writing(self):
+        self.git("remote", "set-url", "--add", "--push", "origin", self.second)
+        self.token = self.push()["previewId"]
+        # Formal confirmation simulates both destinations first. Mutate the
+        # configured list inside the original hook on the first real write.
+        self.install("echo called >> calls\n"
+                     "if test $(wc -l < calls) = 3; then git config --add remote.origin.pushurl "
+                     "'https://user:sample-secret@example.invalid/repo?key=hidden'; fi")
+        with self.assertRaises(core.HubError) as failure:
+            self.push(self.token)
+        details = failure.exception.details
+        self.assertEqual(details["code"], "preview_stale")
+        self.assertEqual(details["changes"], ["push_urls"])
+        self.assertEqual(details["previewUrls"], [self.first, self.second])
+        self.assertEqual(details["pushUrls"], [self.first, self.second, "https://example.invalid/repo"])
+        self.assertEqual([r["status"] for r in details["destinations"]], ["changed", "not_attempted"])
+        self.assertEqual([self.git("rev-parse", "main", cwd=d) for d in (self.first, self.second)], [self.base] * 2)
+        review = push_review.read(self.project, self.token, status_only=True)
+        self.assertEqual(review["conflict"], details["conflict"])
+        for secret in ("sample-secret", "?key=hidden"):
+            self.assertNotIn(secret, json.dumps(details) + core.REGISTRY_FILE.read_text("utf8"))
+
+    def test_hook_change_after_first_write_keeps_the_reason_for_agent_and_review(self):
+        self.git("remote", "set-url", "--add", "--push", "origin", self.second)
+        self.token = self.push()["previewId"]
+        self.install("echo called >> calls\n"
+                     "if test $(wc -l < calls) = 4; then git config --add remote.origin.pushurl ../third.git; fi")
+        with self.assertRaises(core.HubError) as failure:
+            self.push(self.token)
+        details = failure.exception.details
+        self.assertEqual(details["changes"], ["push_urls"])
+        self.assertEqual([r["status"] for r in details["destinations"]], ["pushed", "changed"])
+        self.assertEqual(self.git("rev-parse", "main", cwd=self.first), self.git("rev-parse", "HEAD"))
+        self.assertEqual(self.git("rev-parse", "main", cwd=self.second), self.base)
+        review = push_review.read(self.project, self.token, status_only=True)
+        self.assertEqual(review["delivery"]["changes"], ["push_urls"])
+        self.assertEqual(review["delivery"]["destinations"], details["destinations"])
+        saved = core.active_preview_snapshot(self.project["id"], self.token)
+        self.assertEqual(push_conflict.inspect(self.project, saved).details["conflict"], details["conflict"])
+        with self.assertRaises(core.HubError) as declined:
+            core.decline_preview(self.project["id"], self.token, "stop")
+        self.assertEqual(declined.exception.details["destinations"], details["destinations"])

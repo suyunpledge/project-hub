@@ -4,14 +4,14 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 
-from . import core
+from . import agent_profiles, core
 
 
 MARKETPLACE = "project-hub-local"
 PLUGIN = "project-hub"
+WORKFLOW = agent_profiles.WORKFLOW.name
 
 
 def _write(path, content):
@@ -32,31 +32,30 @@ def _json(path, data):
     _write(path, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
 
 
-def catalog_command():
-    python = Path(sys.executable)
-    if python.name.lower() == "pythonw.exe" and python.with_name("python.exe").is_file():
-        python = python.with_name("python.exe")
-    return [str(python), str(core.ROOT / "hub.py"), "--data", str(core.DATA_DIR.resolve()), "mcp", "--catalog-only"]
-
-
-def prepare(*, install=False):
+def prepare(*, install=False, workflow=False):
     data = core.DATA_DIR.resolve()
-    root = data / "codex-marketplace"
-    plugin = root / "plugins" / PLUGIN
-    command, *args = catalog_command()
-    skill = Path(__file__).parent / "plugin_assets" / "organize-projects" / "SKILL.md"
-    _write(plugin / "skills" / "organize-projects" / "SKILL.md", skill.read_bytes())
-    _json(plugin / ".mcp.json", {"mcpServers": {"project-hub-catalog": {
+    root = data / ("codex-workflow-marketplace" if workflow else "codex-marketplace")
+    name = WORKFLOW if workflow else PLUGIN
+    market = WORKFLOW + "-local" if workflow else MARKETPLACE
+    title = "Project Hub 开发" if workflow else "Project Hub"
+    description = "核实远端、提交改动、预演并按编号推送或送审" if workflow else "查找并整理本机项目"
+    plugin = root / "plugins" / name
+    profile = agent_profiles.WORKFLOW if workflow else agent_profiles.CATALOG
+    command, *args = profile.command()
+    skill_name = "push-project" if workflow else "organize-projects"
+    skill = Path(__file__).parent / "plugin_assets" / skill_name / "SKILL.md"
+    _write(plugin / "skills" / skill_name / "SKILL.md", skill.read_bytes())
+    _json(plugin / ".mcp.json", {"mcpServers": {profile.name: {
         "command": command, "args": args}}})
     _json(plugin / ".codex-plugin" / "plugin.json", {
-        "name": PLUGIN, "version": "1.0.0", "description": "查找本机登记的代码仓库并整理分组和标签。",
+        "name": name, "version": "1.0.0", "description": description,
         "skills": "./skills/", "mcpServers": "./.mcp.json",
-        "interface": {"displayName": "Project Hub", "shortDescription": "查找并整理本机项目"}})
+        "interface": {"displayName": title, "shortDescription": description}})
     _json(root / ".agents" / "plugins" / "marketplace.json", {
-        "name": MARKETPLACE, "interface": {"displayName": "Project Hub"},
-        "plugins": [{"name": PLUGIN, "source": {"source": "local", "path": "./plugins/" + PLUGIN},
+        "name": market, "interface": {"displayName": title},
+        "plugins": [{"name": name, "source": {"source": "local", "path": "./plugins/" + name},
                      "category": "Productivity", "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"}}]})
-    selector = f"{PLUGIN}@{MARKETPLACE}"
+    selector = f"{name}@{market}"
     if install:
         cli = (shutil.which("codex.exe") if os.name == "nt" else None) or shutil.which("codex")
         if not cli:
@@ -73,7 +72,7 @@ def prepare(*, install=False):
             if result.returncode:
                 detail = result.stderr.strip() or result.stdout.strip()
                 if "already added from a different source" in detail:
-                    detail = (f"已有同名来源指向另一处登记库。如要切换，先执行 codex plugin marketplace remove {MARKETPLACE}，"
+                    detail = (f"已有同名来源指向另一处登记库。如要切换，先执行 codex plugin marketplace remove {market}，"
                               "再用新数据目录重新安装。")
                 raise core.HubError(f"Codex 安装插件失败。{detail}", code="codex_plugin_install_failed",
                                     marketplacePath=str(root))

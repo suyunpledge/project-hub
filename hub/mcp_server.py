@@ -19,7 +19,7 @@ import sys
 import threading
 import traceback
 
-from . import __version__, board, core, git_requests, github, manage, push_conflict, push_review, search
+from . import __version__, agent_profiles, board, core, git_requests, github, manage, push_conflict, push_review, search
 
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SERVER = {"name": "project-hub", "title": "Project Hub", "version": __version__}
@@ -52,9 +52,12 @@ TOOLS = [
            "wholeWord": {**B, "description": "只匹配完整词或标识符"},
            "globs": {**ARR, "description": "文件通配，如 *.py"}, "maxHits": {**I, "description": "每个项目最多返回的行数"}},
           ["pattern"], read_only=True),
+    _tool("hub_remote_status", "核实推送目标",
+          "只读查询实际推送地址，返回每个目标的最新提交、领先和落后数量。diverged 表示分叉，unknown 需要重新核实。",
+          {"project": PROJECT, "branch": S, "remote": S, "to": S}, ["project"], read_only=True, open_world=True),
     _tool("hub_overview", "项目总览",
-          "所有项目的分支、未提交改动数、领先/落后上游、最近提交、远端；可按分组过滤。",
-          {"group": S}, read_only=True),
+          "项目总览的领先和落后数来自本地缓存。需要实时状态时，按项目调用 hub_remote_status。",
+          {"group": S, "verifyAhead": {**B, "description": "核实本地领先的项目，实际推送地址的结果见 remoteCheck"}}, read_only=True, open_world=True),
     _tool("hub_info", "项目详情", "项目配置、类型、标签、远端地址、README 开头和最近提交。",
           {"project": PROJECT}, ["project"], read_only=True),
     _tool("hub_catalog", "查看登记库与分组", "查看本机 Project Hub 已登记的项目总数、分组及各组数量。",
@@ -90,6 +93,9 @@ TOOLS = [
           ["project"], read_only=True),
     _tool("hub_run", "运行并捕获报错", "运行项目命令最多 timeout 秒，返回输出尾部和解析出的报错位置。",
           {"project": PROJECT, "command": S, "timeout": {"type": "number"}}, ["project"]),
+    _tool("hub_push_history", "查询推送历史", "查看各分支的活动预演和近期审核回执，包括来源、尝试次数、最近失败原因。"
+          "仅用于核对，请勿直接取最新编号执行推送。",
+          {"project": PROJECT, "limit": {**I, "minimum": 1, "maximum": 64}}, ["project"], read_only=True),
     _tool("hub_push_review", "核对推送预演", "按编号查看预演或最终回执。可设 waitSeconds 阻塞等待人工确认/退回或冲突变化。"
           "多地址推送中断时，delivery.destinations 是最近的执行或核对结果，destinations[].action 是原预演计划。",
           {"project": PROJECT, "previewId": S,
@@ -99,10 +105,10 @@ TOOLS = [
     _tool("hub_push", "推送分支",
           "推送本地分支到已配置的远端。先 dryRun=true 预演拿到 previewId、reviewUrl 与 preflight 摘要，再带 previewId 正式推送。"
           "预演可传入提交回执的 expectedSha。把 reviewUrl（或 reviewFragment）交给人工审核，用 hub_push_review(waitSeconds=...) 等待结果。"
-          "遇到 non_fast_forward 可核对目标后调用 hub_sync，同步完成后重新预演。"
+          "遇到 non_fast_forward 请停止推送，核对目标并整合远端改动后重新预演。"
           "推送 github.com 远端需要用户已授权「推送」。",
           {"project": PROJECT, "branch": S, "remote": S, "to": S, "dryRun": B, "previewId": S,
-           "expectedSha": {**S, "description": "仅用于预演；要求本地分支指向指定的完整提交 SHA"},
+           "expectedSha": {**S, "description": "绑定完整提交 SHA，确认时可沿用预演原值"},
            "expectedDestination": {**S, "description": "预演时原样传入同步回执中的目标指纹"}},
           ["project"], destructive=True, open_world=True),
     _tool("hub_sync", "同步远端分支",
@@ -128,7 +134,7 @@ TOOLS = [
 ]
 
 
-CATALOG_TOOLS = [tool for tool in TOOLS if tool["name"] in {"hub_catalog", "hub_search", "hub_info", "hub_organize"}]
+_BY_NAME = {tool["name"]: tool for tool in TOOLS}
 CATALOG_INSTRUCTIONS = ("用户想找本机项目或整理仓库时，使用 Project Hub 的登记库。hub_catalog 显示总数和已有分组，"
                         "hub_search 可按项目、分组、标签或类型查找。同名时核对路径，使用返回的 ref。"
                         "用户要求执行整理时，hub_organize 可以批量调整分组及标签。")
@@ -164,8 +170,13 @@ def _call(name: str, a: dict, *, cancelled=None):
         return search.grep(a["pattern"], a.get("projects"), a.get("group"), a.get("tags"), bool(a.get("regex")),
                            a.get("ignoreCase", True), a.get("globs"), a.get("maxHits", 50),
                            whole_word=a.get("wholeWord", False))
+    if name == "hub_remote_status":
+        from . import remote_state
+        return remote_state.inspect(core.find_project(a["project"]), a.get("branch"), a.get("remote"), a.get("to"))
     if name == "hub_overview":
-        return manage.overview(a.get("group"))
+        if not isinstance(a.get("verifyAhead", False), bool):
+            raise core.HubError("verifyAhead 需要布尔值。")
+        return manage.overview(a.get("group"), verify_ahead=a.get("verifyAhead", False))
     if name == "hub_info":
         p = core.find_project(a["project"])
         isgit = core.is_git(p["path"])
@@ -192,6 +203,8 @@ def _call(name: str, a: dict, *, cancelled=None):
         r = core.run_once(core.find_project(a["project"]), a.get("command"), float(a.get("timeout", 30)))
         r["lines"] = r["lines"][-120:]
         return r
+    if name == "hub_push_history":
+        return core.push_history(core.find_project(a["project"])["id"], a.get("limit", 20))
     if name == "hub_push_review":
         if not a.get("previewId"):
             raise core.HubError("请指定要审核的预演编号。", code="preview_id_required")
@@ -235,8 +248,8 @@ def _result(payload, is_error=False) -> dict:
 
 def handle(msg: dict, session=None, *, cancelled=None) -> dict | None:
     method, mid = msg.get("method"), msg.get("id")
-    catalog_only = session is not None and session.catalog_only
-    available = CATALOG_TOOLS if catalog_only else TOOLS
+    profile = session.profile if session else agent_profiles.FULL
+    available = _BY_NAME if profile.tools is None else profile.tools
     if mid is None:  # notification (initialized, cancelled, …)
         if session and method == "notifications/initialized":
             session.ready = True
@@ -248,8 +261,7 @@ def handle(msg: dict, session=None, *, cancelled=None) -> dict | None:
             wanted = (msg.get("params") or {}).get("protocolVersion")
             return _ok(mid, {"protocolVersion": wanted if wanted in PROTOCOLS else PROTOCOLS[0],
                              "capabilities": {"tools": {"listChanged": False}, "logging": {}}, "serverInfo": SERVER,
-                             "instructions": CATALOG_INSTRUCTIONS if catalog_only else CATALOG_INSTRUCTIONS +
-                                             " 此连接也可提交到分支、检查/运行并按预演推送。"})
+                             "instructions": CATALOG_INSTRUCTIONS + profile.guidance})
         if method == "ping":
             return _ok(mid, {})
         if method == "logging/setLevel":
@@ -260,17 +272,23 @@ def handle(msg: dict, session=None, *, cancelled=None) -> dict | None:
                 session.level = level
             return _ok(mid, {})
         if method == "tools/list":
-            return _ok(mid, {"tools": available})
+            return _ok(mid, {"tools": [_BY_NAME[name] for name in available]})
         if method == "tools/call":
             params = msg.get("params") or {}
             name, args = params.get("name"), params.get("arguments") or {}
-            if name not in {t["name"] for t in available}:
+            if not isinstance(name, str) or name not in available:
                 return _err(mid, -32602, f"Unknown tool: {name}")
+            if not isinstance(args, dict):
+                return _err(mid, -32602, "Expected an arguments object")
             exec_token = (args.get("previewId") if session and name == "hub_push"
                           and not args.get("dryRun") and isinstance(args.get("previewId"), str) else None)
             if exec_token:
                 session.begin_exec(exec_token)
             try:
+                if (profile is agent_profiles.WORKFLOW and name == "hub_push"
+                        and args.get("dryRun", False) is False and not args.get("previewId")):
+                    raise core.HubError("请先用 dryRun=true 预演，再传回 pushArguments 中的 previewId。",
+                                        code="preview_id_required")
                 result = _call(name, args, cancelled=cancelled)
                 if session and session.ready and name == "hub_push":
                     if result.get("dryRun"):
@@ -307,9 +325,10 @@ _LEVELS = ("debug", "info", "notice", "warning", "error", "critical", "alert", "
 
 
 class _Session:
-    def __init__(self, send, *, catalog_only=False):
+    def __init__(self, send, *, catalog_only=False, workflow=False):
         self.send = send
-        self.catalog_only = catalog_only
+        self.profile = (agent_profiles.CATALOG if catalog_only else
+                        agent_profiles.WORKFLOW if workflow else agent_profiles.FULL)
         self.ready = False
         self.level = "info"
         self.stop = threading.Event()
@@ -326,7 +345,8 @@ class _Session:
 
     def dispatch_wait(self, msg):
         params = msg.get("params")
-        if self.catalog_only or msg.get("method") != "tools/call" or not isinstance(params, dict) or params.get("name") != "hub_push_review":
+        if (self.profile is agent_profiles.CATALOG or msg.get("method") != "tools/call"
+                or not isinstance(params, dict) or params.get("name") != "hub_push_review"):
             return False
         args = params.get("arguments")
         wait = args.get("waitSeconds") if isinstance(args, dict) else None
@@ -395,12 +415,11 @@ class _Session:
         with self.lock:
             if token in self.executing:
                 return
-        reg = core.load_registry()
-        _, saved = core._find_preview(reg, pid, token)
+        saved, receipt = push_review.lookup(pid, token)
         saved = saved or {}
         level, event = "error", None
         if saved.get("previewId") == token and not core.preview_expired(saved):
-            project = next((p for p in reg["projects"] if p["id"] == pid), None)
+            project = core.find_project("id:" + pid)
             if project:
                 error = push_conflict.inspect(project, saved)
                 if not error:
@@ -409,14 +428,11 @@ class _Session:
                 if error.details.get("code") == "preview_stale" and not saved.get("attempted") and not saved.get("stale"):
                     with core._project_push_lock(pid, wait=False):
                         core._invalidate_preview(pid, token, error)
-                _, latest = core._find_preview(core.load_registry(), pid, token)
-                latest = latest or {}
+                latest = core.active_preview_snapshot(pid, token) or {}
                 if (latest.get("previewId") != token or core.preview_expired(latest)
                         or latest.get("attempted") != saved.get("attempted") or latest.get("delivery") != saved.get("delivery")):
                     return
         else:
-            receipt = next((r for r in reversed(reg.get("pushPreviewHistory", {}).get(pid, []))
-                            if r.get("previewId") == token), None)
             if receipt and receipt.get("status") == "declined":
                 level = "warning"
                 event = {
@@ -444,7 +460,7 @@ class _Session:
             self.notify(level, event)
 
 
-def serve(*, catalog_only=False) -> None:
+def serve(*, catalog_only=False, workflow=False) -> None:
     """Newline-delimited JSON-RPC on stdin/stdout. Logs go to stderr only."""
     stdin = sys.stdin.buffer
     stdout = sys.stdout.buffer
@@ -453,7 +469,7 @@ def serve(*, catalog_only=False) -> None:
         with lock:
             stdout.write(json.dumps(data, ensure_ascii=False).encode("utf-8") + b"\n")
             stdout.flush()
-    session = _Session(send, catalog_only=catalog_only)
+    session = _Session(send, catalog_only=catalog_only, workflow=workflow)
     try:
         _serve_requests(stdin, session)
     finally:
@@ -479,13 +495,3 @@ def _serve_requests(stdin, session):
                 reply = handle(msg, session) if isinstance(msg, dict) else _err(None, -32600, "Invalid Request")
         if reply is not None:
             session.send(reply)
-
-
-def config_snippets(python: str, script: str) -> dict:
-    return {
-        "claude": f'claude mcp add project-hub -- "{python}" "{script}" mcp',
-        "codex": f'[mcp_servers.project-hub]\ncommand = "{python.replace(chr(92), "/")}"\n'
-                 f'args = ["{script.replace(chr(92), "/")}", "mcp"]',
-        "json": json.dumps({"mcpServers": {"project-hub": {"command": python, "args": [script, "mcp"]}}},
-                           ensure_ascii=False, indent=2),
-    }

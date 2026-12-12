@@ -127,6 +127,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("project")
     s.add_argument("--commit", help="要补记留言的完整提交 SHA")
     s.add_argument("--goal", help="补记目标，默认使用提交说明")
+    s = sp.add_parser("remote-status", help="只读核实实际推送地址的分支和分叉情况")
+    s.add_argument("project")
+    s.add_argument("-b", "--branch", help="本地分支，默认当前分支")
+    s.add_argument("--remote", help="推送远端")
+    s.add_argument("--to", help="远端目标分支，默认同名分支")
     s = sp.add_parser("push", help="将本地分支的已提交内容推送到已配置的远端")
     s.add_argument("project")
     s.add_argument("-b", "--branch", help="本地分支，默认当前分支")
@@ -135,13 +140,16 @@ def build_parser() -> argparse.ArgumentParser:
     mode = s.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="连接远端预演推送并记录目标状态")
     mode.add_argument("--preview-id", help="按指定的成功预演核对并推送")
-    s.add_argument("--expect-sha", help="预演前核对本地分支，指定要发布的完整提交 SHA")
+    s.add_argument("--expect-sha", help="绑定完整提交 SHA，确认时可沿用原值或仅传预演编号")
     s.add_argument("--expect-destination", help="核对恢复回执中记录的推送目标指纹")
     s = sp.add_parser("push-review", help="查看指定推送预演的变更或回执")
     s.add_argument("project")
     s.add_argument("--preview-id", required=True)
     s.add_argument("--status-only", action="store_true", help="只读审核状态和回执，跳过提交及文件差异")
     s.add_argument("--wait", type=float, default=0, help="阻塞等待审核结果或冲突变化的最长秒数（0-120）")
+    s = sp.add_parser("push-history", help="只读查询各分支当前预演和近期审核回执")
+    s.add_argument("project")
+    s.add_argument("--limit", type=int, default=20, help="最近历史回执数量，最多 64 条")
     s = sp.add_parser("sync", help="将远端提交整合到指定本地分支，支持快进、变基和合并")
     s.add_argument("project")
     s.add_argument("-b", "--branch", help="本地分支，默认当前分支")
@@ -175,6 +183,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--max", type=int, default=50, help="每个项目最多显示的行数")
     s = sp.add_parser("overview", help="所有项目的分支、改动、领先/落后与最近提交")
     s.add_argument("--group")
+    s.add_argument("--verify-ahead", action="store_true", help="核实本地显示领先的项目，逐一查询实际推送地址")
     s = sp.add_parser("pin", help="置顶项目")
     s.add_argument("projects", nargs="+")
     s = sp.add_parser("unpin", help="取消置顶")
@@ -212,17 +221,23 @@ def build_parser() -> argparse.ArgumentParser:
     for sub in gs.choices.values():
         sub.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     mcp = sp.add_parser("mcp", help="以 MCP 服务器运行（stdio），供 Agent 调用")
-    mcp.add_argument("--catalog-only", action="store_true", help="仅开放项目发现、分组和标签工具")
+    profile = mcp.add_mutually_exclusive_group()
+    profile.add_argument("--catalog-only", action="store_true", help="仅开放项目发现、分组和标签工具")
+    profile.add_argument("--workflow", action="store_true", help="开放整理、核实、提交及按编号推送，不开放运行和建仓")
     plugin = sp.add_parser("codex-plugin", help="为当前登记库生成 Codex 项目整理插件")
     plugin.add_argument("--install", action="store_true", help="通过 Codex CLI 安装并启用到当前用户")
     agents = sp.add_parser("local-agents", help="检测本机独立 Agent 的项目整理入口")
     agents.add_argument("--install", action="store_true", help="在已检测到的个人配置中接入当前登记库")
+    for parser in (agents, plugin):
+        parser.add_argument("--workflow", action="store_true", help="单独接入可提交和按预演编号推送的开发工具")
+    agents.add_argument("--agent", help="指定开发工具的目标 MCP 客户端，例如 WorkBuddy")
     swe = sp.add_parser("swe-agent", help="检查 SWE-agent 的本机 Docker 项目整理接入")
     changes = swe.add_mutually_exclusive_group()
     changes.add_argument("--install", action="store_true", help="在 SWE-agent 的单任务运行入口启用目录工具")
     changes.add_argument("--remove", action="store_true", help="移除该入口的 Project Hub 接入")
     swe.add_argument("--swe-root", help="SWE-agent 源码目录，默认检测当前 Python 环境")
-    sp.add_parser("mcp-config", help="打印在 Claude Code / Codex 中注册 MCP 的配置")
+    config = sp.add_parser("mcp-config", help="打印在 Claude Code / Codex 中注册 MCP 的配置")
+    config.add_argument("--workflow", action="store_true", help="生成只含项目整理和提交推送工具的开发连接")
     # Keep the documented trailing flag and preserve a global --json before the command.
     for command in sp.choices.values():
         command.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
@@ -371,6 +386,12 @@ def main(argv: list[str] | None = None) -> int:
             elif a.goal:
                 raise core.HubError("补记目标时请传入 --commit。")
             out(board.read(p), j)
+        elif a.cmd == "remote-status":
+            from hub import remote_state
+            r = remote_state.inspect(core.find_project(a.project), a.branch, a.remote, a.to)
+            out(r, j, remote_state.describe(r))
+            if not r["verified"]:
+                return 2
         elif a.cmd == "push":
             r = core.push_project(core.find_project(a.project), a.branch, a.remote, a.to, a.dry_run, a.preview_id,
                                   expected_sha=a.expect_sha, expected_destination=a.expect_destination)
@@ -396,8 +417,7 @@ def main(argv: list[str] | None = None) -> int:
                 stats = "".join(ranges)
                 dirty = (f"\n⚠ 注意：工作区仍有 {pf['uncommittedCount']} 个未提交改动未包含在本次推送中"
                          if pf.get("uncommittedCount") else "")
-                auth = pf.get("authorization") or {}
-                grant = (f"\n权限提示：{auth['reason']}" if auth.get("agentPushAllowed") is False and auth.get("reason") else "")
+                grant = f"\n{pf['guidance']}" if pf.get("guidance") else ""
                 link = r.get("reviewUrl") or f'桌面未运行。使用 desktop --open "{r["reviewFragment"]}" 打开此编号。'
                 extra = f"{stats}{dirty}{grant}\n预演编号：{r['previewId']}\n审核入口：{link}"
             out(r, j, f"{action}：{r['branch']} → {r['remote']}/{r['target']}  {r['sha'][:12]}"
@@ -405,6 +425,8 @@ def main(argv: list[str] | None = None) -> int:
         elif a.cmd == "push-review":
             out(push_review.read(core.find_project(a.project), a.preview_id, status_only=a.status_only,
                                  wait_seconds=a.wait), j)
+        elif a.cmd == "push-history":
+            out(core.push_history(core.find_project(a.project)["id"], a.limit), j)
         elif a.cmd == "sync":
             r = core.sync_branch(core.find_project(a.project), a.branch, a.remote, a.from_branch, strategy=a.strategy,
                                  expected_sha=a.expect_sha, expected_destination=a.expect_destination)
@@ -442,10 +464,10 @@ def main(argv: list[str] | None = None) -> int:
             out(r, j, "\n".join(lines))
         elif a.cmd == "overview":
             from hub import manage
-            r = manage.overview(a.group)
+            r = manage.overview(a.group, verify_ahead=a.verify_ahead)
             sm = r["summary"]
-            rows = [f"{sm['projects']} 个项目：{sm['dirty']} 个有未提交改动，{sm['ahead']} 个待推送，"
-                    f"{sm['behind']} 个落后上游，{sm['missing']} 个目录失效，{sm['noRemote']} 个无远端"]
+            rows = [(f"{sm['projects']} 个项目：{sm['dirty']} 个有未提交改动，按本地缓存 {sm['ahead']} 个领先，"
+                     f"{sm['behind']} 个落后，{sm['missing']} 个目录失效，{sm['noRemote']} 个无远端")]
             for p in r["projects"]:
                 if not p["exists"]:
                     state = "目录不存在"
@@ -457,6 +479,9 @@ def main(argv: list[str] | None = None) -> int:
                     state = (f"{p['branch']}" + (f" ✎{p['changes']}" if p["changes"] else "")
                              + (f" ↑{p['ahead']}" if p["ahead"] else "") + (f" ↓{p['behind']}" if p["behind"] else ""))
                 rows.append(f"{'★' if p['pinned'] else ' '} {p['id']:<24} {state}")
+                if check := p.get("remoteCheck"):
+                    from hub import remote_state
+                    rows.append("  " + (check.get("error") or remote_state.describe(check)))
             out(r, j, "\n".join(rows))
         elif a.cmd in ("pin", "unpin"):
             from hub import manage
@@ -503,11 +528,11 @@ def main(argv: list[str] | None = None) -> int:
                 out(r, j, f"{'已新建并' if r['created'] else '已'}推送 {r['branch']} → {r['url']}")
         elif a.cmd == "mcp":
             from hub import mcp_server
-            mcp_server.serve(catalog_only=a.catalog_only)
+            mcp_server.serve(catalog_only=a.catalog_only, workflow=a.workflow)
         elif a.cmd == "codex-plugin":
             from hub import agent_plugin
-            r = agent_plugin.prepare(install=a.install)
-            label = "已启用 Project Hub 插件，请在新会话中查找或整理项目。" if a.install else "已生成本机 Codex 插件。"
+            r = agent_plugin.prepare(install=a.install, workflow=a.workflow)
+            label = f"已启用 {r['plugin']}，请使用新会话。" if a.install else "已生成本机 Codex 插件。"
             out(r, j, f"{label}\n{r['marketplacePath']}")
         elif a.cmd == "swe-agent":
             from hub.swe_install import setup
@@ -515,14 +540,14 @@ def main(argv: list[str] | None = None) -> int:
             out(result, j, f"SWE-agent  {result['status']}  {result['path']}")
         elif a.cmd == "local-agents":
             from hub.local_agents import connect
-            rows = connect(install=a.install)
+            rows = connect(install=a.install, workflow=a.workflow, agent=a.agent)
             out(rows, j, "\n".join(f"{r['agent']}  {r['status']}  {r.get('reason', r['path'])}" for r in rows)
                 or "没有发现支持的独立 Agent 配置。")
             if any(r["status"] == "skipped" for r in rows):
                 return 2
         elif a.cmd == "mcp-config":
-            from hub import mcp_server
-            r = mcp_server.config_snippets(sys.executable, str(core.ROOT / "hub.py"))
+            from hub import agent_profiles
+            r = agent_profiles.config_snippets(workflow=a.workflow)
             out(r, j, "Claude Code：\n  " + r["claude"] + "\n\nCodex（~/.codex/config.toml）：\n" + r["codex"]
                 + "\n\n通用 JSON：\n" + r["json"])
     except core.HubError as e:

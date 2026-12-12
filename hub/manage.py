@@ -42,11 +42,13 @@ def _read_overview_status(row: dict) -> None:
             row["statusError"] = f"Git 未能读取工作区状态（退出码 {r.returncode}）。"
         return
     row["git"] = True
-    row.update(branch="", ahead=0, behind=0, changes=0, upstream=None)
+    row.update(branch="", ahead=0, behind=0, changes=0, upstream=None, trackingSource="local")
     has_commit = True
     for line in r.stdout.decode("utf-8", "replace").splitlines():
         if line == "# branch.oid (initial)":
             has_commit = False
+        elif line.startswith("# branch.oid "):
+            row["headSha"] = line[13:]
         elif line.startswith("# branch.head "):
             row["branch"] = line[14:]
         elif line.startswith("# branch.upstream "):
@@ -75,7 +77,7 @@ def _read_overview_status(row: dict) -> None:
                 break
 
 
-def overview(group: str | None = None) -> dict:
+def overview(group: str | None = None, *, verify_ahead=False) -> dict:
     """Status of every registered project: branch, uncommitted changes, ahead/behind, last commit."""
     reg = core.load_catalog()
     projects = reg["projects"]
@@ -91,6 +93,10 @@ def overview(group: str | None = None) -> dict:
         pending = core.active_preview_summary(r["id"], warm_only=True)
         if pending:
             r["pendingPush"] = pending
+    if verify_ahead:
+        from .remote_state import check_overview
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            list(pool.map(check_overview, [row for row in rows if row.get("ahead")]))
     rows.sort(key=lambda r: (not r["pinned"], -(r.get("lastCommit") or {}).get("time", 0), r["id"]))
     summary = {
         "projects": len(rows), "missing": sum(not r["exists"] for r in rows),
@@ -101,6 +107,12 @@ def overview(group: str | None = None) -> dict:
         "notGit": sum(r["exists"] and r["git"] is False for r in rows),
         "unavailable": sum("statusError" in r for r in rows),
     }
+    if verify_ahead:
+        checks = [row["remoteCheck"] for row in rows if "remoteCheck" in row]
+        summary["remoteVerified"] = sum(check["verified"] for check in checks)
+        summary["remoteUnknown"] = len(checks) - summary["remoteVerified"]
+        summary["diverged"] = sum(any(d["status"] == "diverged" for d in check.get("destinations", []))
+                                  for check in checks)
     return {"summary": summary, "projects": rows, "seconds": round(time.time() - t0, 2)}
 
 

@@ -62,7 +62,7 @@ const fileIcon = (name) => {
   return `<span class="ficon" style="--fc:${color}">${esc(label)}</span>`;
 };
 
-const PLACEHOLDER = `<div class="placeholder"><div>${ico("code")}<div>从左侧选择文件查看源码</div><div class="hint">可切换查看工作区或任一分支的版本</div></div></div>`;
+const PLACEHOLDER = `<div class="placeholder"><div>${ico("code")}<div>选择文件即可预览源码</div><div class="hint">可切换查看工作区或任一分支的版本</div></div></div>`;
 
 /* ------------------------------------------------------------ sidebar */
 
@@ -76,6 +76,7 @@ async function loadRegistry(showHome = true) {
   appliedRegistry = request;
   if (JSON.stringify(S.reg) !== JSON.stringify(reg)) {
     S.reg = reg;
+    homeLoadedAt = 0;
     if ($("#search").value.trim()) filterSidebar(sidebarTag);
     else renderSidebar();
     if (S.proj) {
@@ -110,13 +111,19 @@ function renderPushBanner() {
     return true;
   });
   if (!pendingProjects.length) {
+    if (box.hidden) return;
     box.hidden = true;
+    delete box.dataset.preview;
     box.replaceChildren();
     return;
   }
   const first = pendingProjects[0];
   const pp = first.pendingPush;
-  const badgeLabel = pp.status === "stale" ? "⚠ 推送预演冲突" : pp.status === "reconcile" ? "⏳ 推送结果待核实" : "🤖 Agent 请求推送审核";
+  const signature = JSON.stringify([first.id, first.name, pp.previewId, pp.status, pp.branch, pp.remote, pp.target, pp.sha, pendingProjects.length]);
+  if (box.dataset.preview === signature) return;
+  box.dataset.preview = signature;
+  const badgeLabel = pp.status === "stale" ? ico("alert", "sm") + "推送预演冲突" :
+    pp.status === "reconcile" ? ico("history", "sm") + "推送结果待核实" : ico("bot", "sm") + "Agent 请求推送审核";
   const more = pendingProjects.length > 1 ? ` <span class="muted small">（另有 ${pendingProjects.length - 1} 个项目待审）</span>` : "";
   box.hidden = false;
   box.innerHTML = `<span class="apb-badge">${badgeLabel}</span>` +
@@ -158,6 +165,8 @@ function filterSidebar(tag = null) {
 }
 
 function renderSidebar() {
+  if (S.pid) $("#btn-home").removeAttribute("aria-current");
+  else $("#btn-home").setAttribute("aria-current", "page");
   const q = $("#search").value.trim();
   const nav = $("#groups");
   const projects = new Map(S.reg.projects.map((p) => [p.id, p]));
@@ -174,14 +183,23 @@ function renderSidebar() {
     if (g.id === "default" && !ps.length) continue;
     const el = h("div", { className: "group" + (S.collapsed.has(g.id) && !q ? " collapsed" : "") });
     el.style.setProperty("--gc", g.color);
-    const head = h("div", { className: "group-head", title: g.description || "" },
-      `<svg class="ico chev"><use href="#i-chev"/></svg><span class="dot"></span><span>${esc(g.name)}</span><span class="count">${ps.length}</span>` +
-      (g.id !== "default" ? `<span class="gmenu" title="分组设置">⋯</span>` : ""));
-    head.onclick = (ev) => {
-      if (ev.target.classList.contains("gmenu")) return editGroup(g);
-      S.collapsed.has(g.id) ? S.collapsed.delete(g.id) : S.collapsed.add(g.id);
+    const head = h("div", { className: "group-head" });
+    const toggle = h("button", { className: "group-toggle", title: g.description || g.name },
+      `<svg class="ico chev"><use href="#i-chev"/></svg><span class="dot"></span><span class="group-name">${esc(g.name)}</span><span class="count">${ps.length}</span>`);
+    head.append(toggle);
+    if (g.id !== "default") {
+      const settings = h("button", { className: "gmenu", title: `分组设置 · ${g.name}`, textContent: "⋯" });
+      settings.setAttribute("aria-label", settings.title);
+      settings.onclick = () => editGroup(g);
+      head.append(settings);
+    }
+    toggle.setAttribute("aria-expanded", String(!el.classList.contains("collapsed")));
+    toggle.onclick = () => {
+      const collapsed = el.classList.toggle("collapsed");
+      toggle.setAttribute("aria-expanded", String(!collapsed));
+      if (q) return;
+      collapsed ? S.collapsed.add(g.id) : S.collapsed.delete(g.id);
       localStorage.hubCollapsed = JSON.stringify([...S.collapsed]);
-      renderSidebar();
     };
     // drop target: drag a project into a group
     el.ondragover = (ev) => { ev.preventDefault(); el.classList.add("drop"); };
@@ -229,7 +247,6 @@ function renderSidebar() {
   const nGroups = S.reg.groups.filter((g) => g.id !== "default").length;
   $("#side-stats").innerHTML = `<span><b>${ps.length}</b>项目</span><span><b>${nGroups}</b>分组</span>` +
     `<span><b style="color:var(--ok)">${ps.filter((p) => p.running).length}</b>运行中</span>`;
-  $("#hero-dash").textContent = ps.length ? `已登记 ${ps.length} 个项目 · 从左侧选择一个开始` : "";
 }
 
 /* ------------------------------------------------------------ project */
@@ -244,11 +261,12 @@ function resetViewer() {
   S.openFile = null; S.fileContent = null; S.editing = false;
   S.sourcePages = null; S.codePage = null;
   $("#editor").hidden = true; $("#viewer").hidden = false;
-  $("#viewer").innerHTML = PLACEHOLDER; $("#file-name").textContent = ""; $("#file-icon").innerHTML = "";
+  $("#viewer").innerHTML = PLACEHOLDER; $("#file-name").textContent = $("#file-name").title = ""; $("#file-icon").innerHTML = "";
   ["#btn-edit", "#btn-save", "#btn-file-code", "#btn-file-preview"].forEach((x) => ($(x).hidden = true));
 }
 
 async function selectProject(pid, keepTab = false) {
+  setDrawer(false);
   if (pid === S.pid && S.proj) return;
   if (!canLeaveFile()) return;
   S.pid = pid;
@@ -270,6 +288,9 @@ async function selectProject(pid, keepTab = false) {
   if ($("#cnt-push")) { $("#cnt-push").textContent = ""; $("#cnt-push").className = ""; }
   if ($("#cnt-board")) $("#cnt-board").textContent = "";
   $("#empty").hidden = true; $("#home").hidden = true; $("#project").hidden = true;
+  const loading = $("#opening-project");
+  loading.textContent = `正在打开 ${S.reg.projects.find((p) => p.id === pid)?.name || pid}…`;
+  loading.hidden = false;
   renderSidebar();
   try { await refreshProject(); }
   catch (e) {
@@ -278,11 +299,14 @@ async function selectProject(pid, keepTab = false) {
     throw e;
   }
   if (S.pid !== pid) return;
+  loading.hidden = true;
   $("#project").hidden = false;
+  $("#project").scrollTop = 0;
   refreshBoardSummary(pid);
   if (!keepTab && !["run", "problems"].includes(S.tab)) switchTab("source");
   pollRun(); pollProblems();
-  await loadFiles();
+  // For a deep link, openFromHash starts the requested view before reading the tree.
+  if (!keepTab) await loadFiles();
 }
 
 function renderProjectGroup() {
@@ -342,7 +366,7 @@ function renderStats() {
     // size to the longest branch name (bold text measures short in auto-width selects)
     const longest = gi.branches.reduce((length, b) => Math.max(length, b.name.length), gi.branch.length);
     html = card("#6d8cff", "branch", "当前分支", `<select id="branch-switch" title="切换工作区分支" style="width:calc(${(longest * 1.15).toFixed(1)}ch + 36px)">${opts || `<option>${esc(gi.branch)}</option>`}</select>`,
-        `${gi.branches.length} 个分支` + (gi.ahead || gi.behind ? ` · ↑${gi.ahead} ↓${gi.behind}` : "")) +
+        `${gi.branches.length} 个分支` + (gi.ahead || gi.behind ? ` · 本地缓存 ↑${gi.ahead} ↓${gi.behind}` : "")) +
       card(gi.changes.length ? "#fbbf24" : "#34d399", "diff", "未提交改动", gi.changes.length ? `${gi.changes.length} 个文件` : "工作区干净",
         gi.changes.length ? esc(gi.changes.slice(0, 3).map((c) => c.path.split("/").pop()).join("、")) : "") +
       card("#c084fc", "commit", "最新提交", last ? esc(last.subject) : "还没有提交", last ? `<span class="sha">${esc(last.sha)}</span> · ${esc(last.when)}` : "");
@@ -357,7 +381,11 @@ function renderStats() {
     : S.activity?.live?.state === "watching" && S.activity.live.files > 0 && !S.activity.live.skipped && !S.activity.watchError ? ["#34d399", "check", "检查结果", "未发现问题", "实时检查中"]
     : ["#22d3ee", "pulse", "运行 / 检查", p.run ? "就绪" : "未配置命令", esc(p.run || "在「运行」页填写命令")];
   html += card(...status);
-  $("#p-stats").innerHTML = html;
+  // A log poll must not replace the branch picker under the user's cursor.
+  if (html !== S.statsHtml) {
+    $("#p-stats").innerHTML = html;
+    S.statsHtml = html;
+  }
 }
 
 // delegated, because the stat cards are re-rendered whenever problems/run state change
@@ -368,12 +396,22 @@ $("#p-stats").onchange = guard(async (ev) => {
   if (gi.changes.length && !confirm(`工作区有 ${gi.changes.length} 处未提交改动，确定切换到 ${ev.target.value}？（git 会拒绝会覆盖改动的切换）`)) { ev.target.value = gi.branch; return; }
   const pid = S.pid;
   try { await api(`projects/${pid}/checkout`, { branch: ev.target.value }); if (pid === S.pid) resetViewer(); toast(`已切换到 ${ev.target.value}`); }
-  finally { await refreshProject(); await loadFiles(); }
+  finally {
+    if (pid === S.pid) {
+      ev.target.value = gi.branch;
+      await refreshProject();
+      if (pid === S.pid) await loadFiles();
+    }
+  }
 });
 
 function switchTab(tab, token = null) {
   S.tab = tab;
-  $$("#tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+  $$("#tabs button").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tab === tab);
+    b.setAttribute("aria-pressed", String(b.dataset.tab === tab));
+  });
+  $("#tabs .active")?.scrollIntoView({ inline: "nearest", block: "nearest" });
   $$(".tab").forEach((t) => (t.hidden = t.id !== "tab-" + tab));
   renderPushBanner();
   if (tab === "changes") renderChanges();
@@ -489,7 +527,7 @@ const openFile = guard(async (path, line = null, searchText = null) => {
   try { f = await api(`projects/${pid}/file?` + qs({ path, ref: revision })); }
   catch (error) {
     if (S.pid !== pid || S.fileRef !== ref || S.openFile !== path) return;
-    $("#file-name").textContent = path;
+    $("#file-name").textContent = $("#file-name").title = path;
     const viewer = $("#viewer");
     viewer.replaceChildren(h("p", {className: "review-notice", textContent: error.message}));
     if (/^[0-9a-f]{40,64}$/.test(ref)) {
@@ -503,7 +541,7 @@ const openFile = guard(async (path, line = null, searchText = null) => {
     return;
   }
   if (S.pid !== pid || S.fileRef !== ref || S.openFile !== path || S.editing) return;
-  $("#file-name").textContent = (S.fileRef ? `[${S.fileRef}] ` : "") + path;
+  $("#file-name").textContent = $("#file-name").title = (S.fileRef ? `[${S.fileRef}] ` : "") + path;
   $("#file-name").classList.remove("muted");
   $("#file-icon").innerHTML = fileIcon(path.split("/").pop());
   $("#editor").hidden = true; $("#viewer").hidden = false;
@@ -625,7 +663,7 @@ function renderChanges() {
   $("#chg-range").textContent = `${changeOffset + 1}–${Math.min(count, changeOffset + changePageSize)} / ${count}`;
   list.innerHTML = gi.changes.length ? "" : `<div class="ok-msg">${ico("check")}<b>工作区干净</b><span class="hint">没有未提交的改动</span></div>`;
   if (!S.chgSel || !gi.changes.some((c) => c.path === S.chgSel)) {
-    $("#chg-diff").innerHTML = `<div class="placeholder"><div>${ico("diff")}<div>${gi.changes.length ? "点左侧文件查看差异" : "没有可查看的差异"}</div><div class="hint">勾选文件后可提交到当前或任意分支</div></div></div>`;
+    $("#chg-diff").innerHTML = `<div class="placeholder"><div>${ico("diff")}<div>${gi.changes.length ? "点击文件查看差异" : "没有可查看的差异"}</div><div class="hint">勾选文件后可提交到当前或任意分支</div></div></div>`;
   }
   for (const c of gi.changes.slice(changeOffset, changeOffset + changePageSize)) {
     const row = h("div", { className: "row" + (S.chgSel === c.path ? " sel" : "") },
@@ -787,6 +825,14 @@ function conflictCardHtml(conflict, branch, remote, target, allowSync) {
 
 function reviewHeroHtml(pid, r) {
   if (!r.sha) return "";
+  const source = (key) => ({ mcp: "MCP Agent", cli: "命令行", review: "审核页" }[key] || "未知入口");
+  const audit = [
+    r.previewSource && `${source(r.previewSource)} 预演`,
+    r.attemptCount && `已尝试 ${r.attemptCount} 次 · 最近由${source(r.lastAttemptSource)}执行`,
+    r.transportRetried && "已重试 TLS 连接",
+    r.lastFailureCode && `最近失败 ${r.lastFailureCode}`,
+    r.closedAt && `${r.closedBy ? source(r.closedBy) + " · " : ""}${new Date(r.closedAt * 1000).toLocaleString()} 结束`,
+  ].filter(Boolean);
   const [label, color, pulse] = reviewStatusMeta[r.status] || ["状态未知", "#94a3b8", false];
   const goal = r.boardGoal || S.boardBySha?.get(r.sha)?.goal || "";
   return `<section class="rv-card rv-hero" style="--rv-c:${color}">` +
@@ -799,6 +845,7 @@ function reviewHeroHtml(pid, r) {
     `<span class="rv-meta-item">预演编号 <button type="button" class="rv-copy-chip" data-copy-val="${esc(r.previewId)}" title="点击复制预演编号">${esc(r.previewId.slice(0, 12))}…</button></span>` +
     (r.replacesPreviewId ? `<span class="rv-meta-item">上一份 ${previewLink(pid, r.replacesPreviewId)}</span>` : "") +
     (r.supersededBy ? `<span class="rv-meta-item">替代编号 ${previewLink(pid, r.supersededBy)}</span>` : "") +
+    audit.map((text) => `<span class="rv-meta-item">${esc(text)}</span>`).join("") +
     `</div>` +
     (goal ? `<div class="rv-goal">${ico("board")}<div><b>Agent 提交目标（协作留言板）</b><div>${esc(goal)}</div></div></div>` : "") +
     `</section>`;
@@ -833,8 +880,8 @@ async function loadPushHistory(pid, activeToken = null) {
     const data = await api(`projects/${encodeURIComponent(pid)}/push-history?limit=12`);
     if (seq !== reviewSequence || pid !== S.pid || S.tab !== "push") return;
     const rows = [];
-    if (data.active && data.active.previewId !== activeToken) {
-      rows.push({...data.active, _isActive: true});
+    for (const item of data.activePreviews || (data.active ? [data.active] : [])) {
+      if (item.previewId !== activeToken) rows.push({...item, _isActive: true});
     }
     for (const item of data.history || []) rows.push(item);
     if (!rows.length) { reviewHistoryBox.replaceChildren(); return; }
@@ -1530,10 +1577,16 @@ $review = ${cli} push-review '${pid.replaceAll("'", "''")}' --preview-id $previe
 ${cli} check '${pid.replaceAll("'", "''")}'
 ${cli} run '${pid.replaceAll("'", "''")}' --timeout 20`;
   dialog("给 Agent 的用法（PowerShell / MCP）",
-    `<p class="hint">Agent 可在终端调用以下命令，也可在「GitHub」设置中一键复制 MCP 配置（含 <code>hub_commit</code> / <code>hub_push</code> / <code>hub_push_review</code> / <code>hub_sync</code>）。</p>` +
+    `<p class="hint">使用 <code>${esc(cli)} mcp --workflow</code> 接入开发工具。先用 <code>hub_remote_status</code> 核对推送地址，再提交、预演和送审。正式推送需预演编号，GitHub 的 Agent 权限在「GitHub」设置中管理。</p>` +
+    `<button type="button" class="ghost small" data-copy-workflow>${ico("copy", "sm")}复制开发连接 MCP 配置</button>` +
     `<pre id="agent-help-pre">${esc(snippet)}</pre>` +
     `<div style="display:flex;align-items:center;justify-content:space-between;margin-top:8px"><span class="hint">详细协议与错误恢复约定见仓库内的 AGENTS.md。</span><button type="button" class="ghost small" data-copy-agent>${ico("copy", "sm")}复制命令模板</button></div>`,
     "", (el) => {
+      el.querySelector("[data-copy-workflow]").onclick = guard(async () => {
+        const config = await api("mcp-config?workflow=1");
+        await navigator.clipboard.writeText(config.json);
+        toast("已复制当前登记库的开发连接 JSON");
+      });
       el.querySelector("[data-copy-agent]").onclick = guard(async () => { await navigator.clipboard.writeText(snippet); toast("已复制 Agent 命令模板"); });
     });
 }
@@ -1760,13 +1813,15 @@ async function openFromHash() {
   const hash = location.hash;
   const [pid, tab, ...file] = decodeURIComponent(hash.slice(1)).split(":");
   if (!pid || !S.reg.projects.some((p) => p.id === pid)) return false;
-  if (pid !== S.pid) {
+  const opening = pid !== S.pid;
+  if (opening) {
     await selectProject(pid, !!tab);
     if (pid !== S.pid || location.hash !== hash) return false;
   }
-  if (tab === "push") { switchTab(tab, file[0] || null); return true; }
-  if (tab && tab !== S.tab) switchTab(tab);
-  if (file.length) await openFile(file.join(":"));
+  if (tab === "push") switchTab(tab, file[0] || null);
+  else if (tab && (opening || tab !== S.tab)) switchTab(tab);
+  if (opening && tab) await loadFiles();
+  if (tab !== "push" && file.length && pid === S.pid && location.hash === hash) await openFile(file.join(":"));
   return true;
 }
 window.addEventListener("hashchange", guard(openFromHash));
@@ -1787,10 +1842,11 @@ document.addEventListener("click", (ev) => {
   $("#search").value = tag.dataset.tag;
   filterSidebar(tag.dataset.tag);
   if (!$("#palette").hidden) closePalette();
-  $("#search").focus();
+  setDrawer(true);
+  showSidebarFilter(true);
 }, true);
 
-/* ------------------------------------------------------------ sidebar resize & starry sky */
+/* ------------------------------------------------------------ navigation and appearance */
 
 (function initSidebarResize() {
   const resizer = $("#sidebar-resizer");
@@ -1819,207 +1875,56 @@ document.addEventListener("click", (ev) => {
   };
 })();
 
-(function initStarfield() {
-  const canvas = $("#starfield");
-  if (!canvas) return;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-
-  const COLORS = [
-    [244, 248, 255],
-    [194, 220, 255],
-    [224, 210, 255],
-    [255, 236, 198],
-    [172, 236, 255],
-  ];
-  // Pre-rendered offscreen glow sprites eliminate per-frame createRadialGradient overhead.
-  const SPRITES = COLORS.map(([cr, cg, cb]) => {
-    const sc = document.createElement("canvas");
-    sc.width = sc.height = 32;
-    const sctx = sc.getContext("2d");
-    const g = sctx.createRadialGradient(16, 16, 0, 16, 16, 16);
-    g.addColorStop(0, `rgba(${cr},${cg},${cb},1)`);
-    g.addColorStop(0.26, `rgba(${cr},${cg},${cb},0.48)`);
-    g.addColorStop(1, `rgba(${cr},${cg},${cb},0)`);
-    sctx.fillStyle = g;
-    sctx.fillRect(0, 0, 32, 32);
-    return sc;
-  });
-  const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
-  let fxOff = localStorage.hubAmbientFx === "0";
-  const fxBtn = $("#btn-fx");
-  const syncFxUi = () => {
-    document.body.classList.toggle("fx-off", fxOff);
-    if (fxBtn) fxBtn.classList.toggle("off", fxOff);
-  };
-  syncFxUi();
-
-  let w = 0, h = 0, dpr = 1;
-  let stars = [];
-  let meteors = [];
-  let rafId = 0;
-  let lastTs = 0;
-  let nextMeteorAt = 3200;
-
-  function makeStars() {
-    const area = w * h;
-    const count = Math.max(100, Math.min(260, Math.round(area / 7200)));
-    stars = [];
-    for (let i = 0; i < count; i++) {
-      const roll = Math.random();
-      const tier = roll < 0.68 ? 0 : roll < 0.94 ? 1 : 2;
-      const r = tier === 0 ? 0.5 + Math.random() * 0.5
-        : tier === 1 ? 1.0 + Math.random() * 0.55
-        : 1.6 + Math.random() * 0.7;
-      const ci = Math.floor(Math.random() * COLORS.length);
-      stars.push({
-        x: Math.random() * w,
-        y: Math.random() * h,
-        r,
-        tier,
-        ci,
-        color: COLORS[ci],
-        base: tier === 0 ? 0.22 + Math.random() * 0.34 : tier === 1 ? 0.46 + Math.random() * 0.36 : 0.72 + Math.random() * 0.26,
-        amp: tier === 0 ? 0.12 + Math.random() * 0.16 : 0.18 + Math.random() * 0.22,
-        speed: 0.00045 + Math.random() * 0.0012,
-        phase: Math.random() * Math.PI * 2,
-        driftX: (tier === 0 ? 0.002 : tier === 1 ? 0.004 : 0.007) * (Math.random() < 0.5 ? 1 : 0.6),
-        driftY: -0.0012 - tier * 0.0012,
-        sparkle: tier === 2 && Math.random() < 0.6,
-      });
-    }
+// Keep the mobile navigation out of the tab order while the workspace is visible.
+const compactNav = matchMedia("(max-width: 900px)");
+function setDrawer(open, restore = false) {
+  const visible = compactNav.matches && open;
+  $("#sidebar").classList.toggle("open", visible);
+  $("#nav-shade").hidden = !visible;
+  $("#open-nav").setAttribute("aria-expanded", String(visible));
+  $("#main").inert = $("#mobile-bar").inert = visible || !$("#palette").hidden;
+  if (visible) $("#close-nav").focus();
+  else if (restore && compactNav.matches) $("#open-nav").focus();
+}
+$("#open-nav").onclick = () => setDrawer(true);
+$("#nav-shade").onclick = $("#close-nav").onclick = () => setDrawer(false, true);
+$("#mobile-home").onclick = () => $("#btn-home").click();
+$("#mobile-search").onclick = () => openPalette();
+compactNav.addEventListener("change", () => setDrawer(false));
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !$("#nav-shade").hidden && !$("#dlg").open && $("#palette").hidden)
+    setDrawer(false, true);
+});
+function showSidebarFilter(visible) {
+  $("#filter-row").hidden = !visible;
+  $("#btn-filter").setAttribute("aria-expanded", String(visible));
+  if (visible) $("#search").focus();
+  else {
+    $("#search").value = "";
+    filterSidebar();
   }
-
-  function resize() {
-    dpr = Math.min(window.devicePixelRatio || 1, 2);
-    w = window.innerWidth || 1280;
-    h = window.innerHeight || 800;
-    canvas.width = Math.round(w * dpr);
-    canvas.height = Math.round(h * dpr);
-    canvas.style.width = w + "px";
-    canvas.style.height = h + "px";
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    makeStars();
-    if (!fxOff) draw(performance.now(), 0);
+}
+$("#btn-filter").onclick = () => showSidebarFilter($("#filter-row").hidden);
+$("#search").addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    event.stopPropagation();
+    showSidebarFilter(false);
+    $("#btn-filter").focus();
   }
+});
 
-  function spawnMeteor(now) {
-    const startX = w * (0.2 + Math.random() * 0.78);
-    const startY = h * (0.04 + Math.random() * 0.36);
-    const angle = Math.PI * (0.68 + Math.random() * 0.14);
-    const speed = 0.5 + Math.random() * 0.3;
-    meteors.push({
-      x: startX, y: startY,
-      vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed,
-      len: 75 + Math.random() * 85, life: 0, maxLife: 620 + Math.random() * 380,
-    });
-    nextMeteorAt = now + 5500 + Math.random() * 7500;
-  }
-
-  function draw(now, dt) {
-    ctx.clearRect(0, 0, w, h);
-    const band = ctx.createLinearGradient(0, h * 0.12, w, h * 0.88);
-    band.addColorStop(0, "rgba(96, 130, 255, 0)");
-    band.addColorStop(0.35, "rgba(104, 138, 255, 0.028)");
-    band.addColorStop(0.55, "rgba(168, 120, 255, 0.038)");
-    band.addColorStop(0.78, "rgba(56, 189, 248, 0.022)");
-    band.addColorStop(1, "rgba(56, 189, 248, 0)");
-    ctx.fillStyle = band;
-    ctx.fillRect(0, 0, w, h);
-
-    for (const s of stars) {
-      if (dt > 0) {
-        s.x += s.driftX * dt;
-        s.y += s.driftY * dt;
-        if (s.x > w + 4) s.x = -4;
-        if (s.y < -4) s.y = h + 4;
-      }
-      const tw = Math.sin(now * s.speed + s.phase);
-      const alpha = Math.max(0.08, Math.min(1, s.base + tw * s.amp));
-      if (s.tier >= 1) {
-        const haloR = s.r * (s.tier === 2 ? 4.4 : 2.7);
-        ctx.globalAlpha = alpha * 0.82;
-        ctx.drawImage(SPRITES[s.ci], s.x - haloR, s.y - haloR, haloR * 2, haloR * 2);
-      }
-      const [cr, cg, cb] = s.color;
-      ctx.globalAlpha = alpha;
-      ctx.fillStyle = `rgb(${cr},${cg},${cb})`;
-      ctx.beginPath();
-      ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
-      ctx.fill();
-
-      if (s.sparkle && alpha > 0.65) {
-        const arm = s.r * (2.5 + tw * 0.6);
-        ctx.globalAlpha = alpha * 0.4;
-        ctx.strokeStyle = `rgb(${cr},${cg},${cb})`;
-        ctx.lineWidth = 0.75;
-        ctx.beginPath();
-        ctx.moveTo(s.x - arm, s.y); ctx.lineTo(s.x + arm, s.y);
-        ctx.moveTo(s.x, s.y - arm); ctx.lineTo(s.x, s.y + arm);
-        ctx.stroke();
-      }
-    }
-    ctx.globalAlpha = 1;
-
-    if (dt > 0) {
-      if (now >= nextMeteorAt && meteors.length < 2) spawnMeteor(now);
-      for (let i = meteors.length - 1; i >= 0; i--) {
-        const m = meteors[i];
-        m.life += dt; m.x += m.vx * dt; m.y += m.vy * dt;
-        const t = m.life / m.maxLife;
-        if (t >= 1) { meteors.splice(i, 1); continue; }
-        const fade = t < 0.2 ? t / 0.2 : 1 - (t - 0.2) / 0.8;
-        const spd = Math.hypot(m.vx, m.vy) || 1;
-        const tx = m.x - (m.vx / spd) * m.len;
-        const ty = m.y - (m.vy / spd) * m.len;
-        const grad = ctx.createLinearGradient(m.x, m.y, tx, ty);
-        grad.addColorStop(0, `rgba(255, 255, 255, ${(0.9 * fade).toFixed(3)})`);
-        grad.addColorStop(0.3, `rgba(173, 210, 255, ${(0.45 * fade).toFixed(3)})`);
-        grad.addColorStop(1, "rgba(139, 92, 246, 0)");
-        ctx.strokeStyle = grad; ctx.lineWidth = 1.5; ctx.lineCap = "round";
-        ctx.beginPath(); ctx.moveTo(m.x, m.y); ctx.lineTo(tx, ty); ctx.stroke();
-      }
-    }
-  }
-
-  function tick(now) {
-    if (fxOff || document.hidden || reduceMotion?.matches) { rafId = 0; return; }
-    if (lastTs && now - lastTs < 30) { rafId = requestAnimationFrame(tick); return; } // cap ~33fps for ultra-low idle GPU
-    const dt = lastTs ? Math.min(50, now - lastTs) : 16;
-    lastTs = now;
-    draw(now, dt);
-    rafId = requestAnimationFrame(tick);
-  }
-
-  function start() {
-    if (fxOff) { if (rafId) { cancelAnimationFrame(rafId); rafId = 0; } ctx.clearRect(0, 0, w, h); return; }
-    if (reduceMotion?.matches) { draw(performance.now(), 0); return; }
-    if (!rafId && !document.hidden) { lastTs = 0; rafId = requestAnimationFrame(tick); }
-  }
-
-  if (fxBtn) {
-    fxBtn.onclick = () => {
-      fxOff = !fxOff;
-      localStorage.hubAmbientFx = fxOff ? "0" : "1";
-      syncFxUi();
-      start();
-    };
-  }
-  window.addEventListener("resize", resize);
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden && rafId) { cancelAnimationFrame(rafId); rafId = 0; }
-    else start();
-  });
-  reduceMotion?.addEventListener?.("change", () => {
-    if (reduceMotion.matches && rafId) { cancelAnimationFrame(rafId); rafId = 0; draw(performance.now(), 0); }
-    else start();
-  });
-
-  resize();
-  start();
-})();
-
-/* ================================================================ v4: overview, palette, GitHub, management */
+// The landscape is rasterized once by the browser. Only the small light layer moves.
+function setAmbient(on) {
+  document.body.classList.toggle("fx-off", !on);
+  $("#btn-fx").classList.toggle("off", !on);
+  $("#btn-fx").setAttribute("aria-pressed", String(on));
+}
+setAmbient(localStorage.hubAmbientFx !== "0");
+$("#btn-fx").onclick = () => {
+  const on = document.body.classList.contains("fx-off");
+  localStorage.hubAmbientFx = on ? "1" : "0";
+  setAmbient(on);
+};
 
 const relTime = (ts) => {
   if (!ts) return "—";
@@ -2029,88 +1934,250 @@ const relTime = (ts) => {
 };
 
 /* ---------------- landing: overview dashboard (or welcome hero when nothing is registered) */
-let homeLoadedAt = 0, homePending = false;
+let homeLoadedAt = 0, homePending = false, homeSnapshot = "";
+const remoteCells = new Map();
 function showLanding(force = false) {
   const landing = !S.pid;
+  if (landing) $("#opening-project").hidden = true;
   const hasProjects = S.reg.projects.length > 0;
   $("#empty").hidden = !landing || hasProjects;
   $("#home").hidden = !landing || !hasProjects;
-  if (landing && hasProjects && (force || Date.now() - homeLoadedAt > 30000)) loadHome();
+  if (!landing || !hasProjects) return;
+  if (force) loadHome();
+  else if (Date.now() - homeLoadedAt > 30000 && !S.homeRows?.some((p) => p.verifying)) loadHome(!!S.homeRows);
 }
 
-const loadHome = guard(async () => {
+// Keep slow Git scans from blocking access to the already loaded catalog.
+function showCatalogWhileLoading() {
+  if (S.pid || S.homeRows) return;
+  renderHomeCards({ projects: S.reg.projects.length });
+  renderHomeTable("all");
+}
+
+const loadHome = guard(async (background = false) => {
   if (homePending || S.pid) return;
   homePending = true;
+  $("#home").setAttribute("aria-busy", "true");
+  $("#home-refresh").disabled = true;
+  $("#home-verify").disabled = true;
   homeLoadedAt = Date.now();
-  $("#home-sub").textContent = "正在读取各项目状态…";
+  if (!background) $("#home-sub").textContent = `正在读取 ${S.reg.projects.length} 个项目的状态…`;
+  const fallback = !S.homeRows ? setTimeout(showCatalogWhileLoading, 350) : null;
   let r;
   try { r = await api("overview"); }
   catch (error) {
+    showCatalogWhileLoading();
     if (!S.pid) $("#home-sub").textContent = "读取总览失败：" + error.message;
     return;
-  } finally { homePending = false; }
-  if (S.pid) return;
+  } finally {
+    clearTimeout(fallback);
+    homePending = false;
+    $("#home").removeAttribute("aria-busy");
+    $("#home-refresh").disabled = false;
+    updateVerification();
+  }
+  if (S.pid || (background && S.homeRows.some((p) => p.verifying))) return;
   const sm = r.summary;
-  $("#home-sub").textContent = `${sm.projects} 个项目 · 读取用时 ${r.seconds}s` +
-    (sm.pendingReviews ? ` · ${sm.pendingReviews} 个待审核 Agent 推送` : "") +
-    (sm.unavailable ? ` · ${sm.unavailable} 个项目状态读取不完整` : "");
-  const card = (c, icon, n, label, filter) =>
-    `<button class="home-card${n ? "" : " zero"}" style="--c:${c}" data-filter="${filter}">${ico(icon)}<b>${n}</b><span>${label}</span></button>`;
-  $("#home-cards").innerHTML =
-    card("#6d8cff", "layers", sm.projects, "全部项目", "all") +
-    card("#fbbf24", "diff", sm.dirty, "有未提交改动", "dirty") +
-    card("#34d399", "upload", sm.ahead, "待推送", "ahead") +
-    card("#22d3ee", "history", sm.behind, "落后上游", "behind") +
-    (sm.pendingReviews ? card("#a855f7", "shield", sm.pendingReviews, "待审核推送", "review")
-                       : card("#c084fc", "github", sm.noRemote, "未配置远端", "noremote")) +
-    card("#f87171", "alert", sm.missing, "目录失效", "missing");
+  const groupCount = S.reg.groups.filter((g) => g.id !== "default").length;
+  const subtitle = `${groupCount} 个分组 · ${S.reg.projects.filter((p) => p.running).length} 个运行中` +
+    (sm.pendingReviews ? ` · ${sm.pendingReviews} 个待审核` : "") +
+    (sm.unavailable ? ` · ${sm.unavailable} 个状态不完整` : "");
+  if ($("#home-sub").textContent !== subtitle) $("#home-sub").textContent = subtitle;
+  // Compare the local snapshot before enriching it with user-requested remote checks.
+  // Unchanged polls keep keyboard focus, selection, scroll and timestamped results.
+  const snapshot = JSON.stringify([S.reg.groups, r.projects]);
+  if (background && homeSnapshot === snapshot) {
+    for (const el of $$("#home-table [data-commit-time]")) {
+      const time = relTime(+el.dataset.commitTime);
+      if (time !== el.textContent) el.textContent = time;
+    }
+    return;
+  }
+  homeSnapshot = snapshot;
   S.homeRows = r.projects;
-  renderHomeTable(S.homeFilter === "review" && !sm.pendingReviews ? "all" : (S.homeFilter || "all"));
-  $$("#home-cards .home-card").forEach((b) => (b.onclick = () => renderHomeTable(b.dataset.filter)));
+  renderHomeCards(sm);
+  updateVerification();
+  const filter = S.homeFilter;
+  renderHomeTable((filter === "review" && !sm.pendingReviews) || (filter === "noremote" && sm.pendingReviews) ? "all" : filter);
 });
 
-function renderHomeTable(filter) {
-  S.homeFilter = filter;
-  $$("#home-cards .home-card").forEach((b) => b.classList.toggle("on", b.dataset.filter === filter));
-  const test = {
-    all: () => true, dirty: (p) => p.changes, ahead: (p) => p.ahead, behind: (p) => p.behind,
-    review: (p) => !!p.pendingPush,
-    noremote: (p) => p.git && !p.statusError && !p.remote, missing: (p) => !p.exists,
-  }[filter] || (() => true);
-  const rows = (S.homeRows || []).filter(test);
-  const g = (id) => groupOf(id);
-  $("#home-table").innerHTML = `<thead><tr><th>项目</th><th>分组</th><th>分支</th><th>状态</th><th>最近提交</th><th>远端</th></tr></thead><tbody>` +
-    (rows.length ? rows.map((p) => {
-      const reviewChip = p.pendingPush ? `<span class="st-chip push" data-jump-review="${esc(p.id)}:${esc(p.pendingPush.previewId)}" title="点击打开推送审核">🤖 待审</span>` : "";
-      const state = (!p.exists ? `<span class="st-chip bad">目录失效</span>` :
-        p.statusError ? `<span class="st-chip warn" title="${esc(p.statusError)}">状态读取不完整</span>` :
-        !p.git ? `<span class="st-chip">非 git</span>` :
-        (p.changes ? `<span class="st-chip warn">✎ ${p.changes}</span>` : `<span class="st-chip ok">干净</span>`) +
-        (p.ahead ? `<span class="st-chip ok">↑${p.ahead}</span>` : "") + (p.behind ? `<span class="st-chip info">↓${p.behind}</span>` : "")) + reviewChip;
-      const remote = p.remote ? (p.remote.includes("github.com") ? `${ico("github", "sm")} ${esc(p.remote.replace(/^https:\/\/github.com\//, "").replace(/\.git$/, ""))}` : esc(p.remote))
-        : p.git ? `<span class="muted">—</span>` : "";
-      return `<tr data-id="${esc(p.id)}"><td><div class="cell-name">${avatar(p)}<div><b>${p.pinned ? ico("star", "pin-mark") : ""}${esc(p.name)}</b>` +
-        `<div class="tags">${(p.tags || []).slice(0, 3).map((t) => tagChip(t, true)).join("")}</div></div></div></td>` +
-        `<td><span class="group-chip" style="--gc:${g(p.group).color}">${esc(g(p.group).name)}</span></td>` +
-        `<td>${p.git ? `<code>${esc(p.branch || "—")}</code>` : ""}</td><td class="st-cell">${state}</td>` +
-        `<td><div class="ellipsis">${esc(p.lastCommit?.subject || "—")}</div><div class="muted small">${relTime(p.lastCommit?.time)}</div></td>` +
-        `<td class="remote-cell">${remote}</td></tr>`;
-    }).join("") : `<tr><td colspan="6" class="muted empty-row">没有符合条件的项目</td></tr>`) + "</tbody>";
-  $$("#home-table [data-jump-review]").forEach((chip) => {
-    chip.onclick = guard(async (ev) => {
-      ev.stopPropagation();
-      const [pid, token] = chip.dataset.jumpReview.split(":");
-      location.hash = `${encodeURIComponent(pid)}:push:${token}`;
-      await openFromHash();
-    });
-  });
-  $$("#home-table tbody tr[data-id]").forEach((tr) => (tr.onclick = guard(() => selectProject(tr.dataset.id))));
+function renderHomeCards(sm) {
+  const card = (c, icon, n, label, filter) =>
+    `<button class="home-card" style="--c:${c}" data-filter="${filter}" ${n == null ? "disabled" : ""}>` +
+    `${ico(icon)}<span>${label}</span><b>${n ?? "—"}</b></button>`;
+  $("#home-cards").innerHTML =
+    card("#81dcff", "layers", sm.projects, "全部项目", "all") +
+    card("#ffc577", "diff", sm.dirty, "未提交改动", "dirty") +
+    card("#60e1b6", "up", sm.ahead, "缓存领先", "ahead") +
+    card("#8cafff", "down", sm.behind, "缓存落后", "behind") +
+    (sm.pendingReviews ? card("#d0acff", "shield", sm.pendingReviews, "待审核推送", "review")
+                       : card("#c5aaff", "github", sm.noRemote, "未配置远端", "noremote")) +
+    card("#ff959b", "alert", sm.missing, "目录失效", "missing");
+  $$("#home-cards .home-card").forEach((b) => (b.onclick = () => renderHomeTable(b.dataset.filter, true)));
 }
+
+function canVerify(p) {
+  return p.git && p.remote && p.headSha && p.branch && p.branch !== "(detached)" && !p.statusError;
+}
+
+function remoteCell(p) {
+  const check = p.remoteCheck;
+  const labels = { synced: "已同步", ahead: "领先", behind: "落后", diverged: "已分叉", new_branch: "远端无此分支", unknown: "未核实" };
+  const targets = (check?.destinations || []).map((d) => {
+    const tone = { synced: "ok", ahead: "info", behind: "warn", diverged: "bad", unknown: "warn" }[d.status] || "";
+    const counts = d.ahead || d.behind ? ` ↑${d.ahead} ↓${d.behind}` : "";
+    return `<div class="remote-target"><span class="st-chip ${tone}">${labels[d.status]}${counts}</span>` +
+      `<span class="remote-url" title="${esc(d.url)}">${esc(d.url)}</span></div>` +
+      (d.error ? `<div class="remote-error">${esc(d.error)}</div>` : "");
+  }).join("");
+  const label = p.verifying ? "核实中…" : check ? "重新核实" : "核实远端";
+  const button = canVerify(p) ? `<button type="button" class="plain" data-verify="${esc(p.id)}" title="${label}" aria-label="${label} · ${esc(p.name)}" ${p.verifying ? "disabled" : ""}>` +
+    `${ico(p.verifying ? "refresh" : "sync")}<span class="${check || p.verifying ? "" : "verify-caption"}">${label}</span></button>` : "";
+  const time = check?.checkedAt ? `<span class="muted">${esc(check.remote)}/${esc(check.target)} · 上次核实 ${new Date(check.checkedAt * 1000).toLocaleTimeString()}</span>` : "";
+  const hint = p.remote ? (p.remote.includes("github.com") ? ico("github","sm") : "") +
+    `<span class="remote-url" title="配置地址 · ${esc(p.remote)}">${esc(p.remote.replace(/^(?:https?:\/\/|git@)github.com[/:]/, "").replace(/\.git$/, ""))}</span>` : "—";
+  return targets + (check?.error ? `<div class="remote-error">${esc(check.error)}</div>` : "") +
+    `<div class="remote-controls">${time || hint}${button}</div>`;
+}
+
+function updateVerification() {
+  const rows = S.homeRows || [];
+  const active = rows.filter((p) => p.verifying).length;
+  const checks = rows.filter((p) => p.remoteCheck).map((p) => p.remoteCheck);
+  const diverged = checks.filter((c) => c.destinations?.some((d) => d.status === "diverged")).length;
+  const failed = checks.filter((c) => !c.verified).length;
+  $("#home-verify").disabled = homePending || !!active || !rows.some((p) => p.ahead && canVerify(p));
+  const note = $("#home-verification");
+  note.hidden = !active && !checks.length;
+  note.textContent = (active ? `正在核实 ${active} 个 · ` : "") +
+    `已核实 ${checks.length - failed} 个项目 · ${diverged} 个存在分叉 · ${failed} 个未完全核实`;
+}
+
+async function verifyProjects(rows) {
+  const view = S.homeRows;
+  if (view.some((p) => p.verifying)) return toast("请等当前核实完成后再试");
+  const queue = rows.filter((p) => canVerify(p) && !p.verifying);
+  const paint = (p) => {
+    const cell = remoteCells.get(p.id);
+    if (cell) cell.innerHTML = remoteCell(p);
+  };
+  for (const p of queue) {
+    p.verifying = true;
+    delete p.remoteCheck;
+    paint(p);
+  }
+  updateVerification();
+  async function worker() {
+    while (queue.length && !S.pid && S.homeRows === view) {
+      const p = queue.shift();
+      let check;
+      try {
+        check = await api(`projects/${encodeURIComponent(p.id)}/remote-status`, {});
+        if (check.project !== p.id || check.sha !== p.headSha || check.branch !== p.branch)
+          throw new Error("分支或提交已变化，请刷新总览");
+      } catch (error) { check = { error: error.message, verified: false }; }
+      p.verifying = false;
+      if (S.pid || S.homeRows !== view) return;
+      p.remoteCheck = check;
+      paint(p);
+      updateVerification();
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(3, queue.length) }, worker));
+  if (S.homeRows === view && queue.length) {
+    for (const p of queue) p.verifying = false;
+    homeLoadedAt = 0;
+  }
+}
+
+const nameOrder = new Intl.Collator("zh-CN", { numeric: true, sensitivity: "base" });
+const homeFilters = {
+  all: () => true, dirty: (p) => p.changes, ahead: (p) => p.ahead, behind: (p) => p.behind,
+  review: (p) => !!p.pendingPush,
+  noremote: (p) => p.git && !p.statusError && !p.remote, missing: (p) => !p.exists,
+};
+
+function homeStatus(p) {
+  if (!p.exists) return `<span class="st-chip bad">${ico("alert")}目录失效</span>`;
+  if (!S.homeRows) return `<span class="muted">状态待读取</span>`;
+  if (p.statusError) return `<span class="st-chip warn" title="${esc(p.statusError)}">状态不完整</span>`;
+  if (!p.git) return `<span class="st-chip">非 Git</span>`;
+  const tree = p.changes ? `<span class="st-chip warn">${ico("diff")}${p.changes} 个改动</span>` :
+    `<span class="st-chip ok">${ico("check")}干净</span>`;
+  return tree + (p.ahead ? `<span class="delta" title="本地缓存领先 ${p.ahead} 个提交">↑${p.ahead}</span>` : "") +
+    (p.behind ? `<span class="delta behind" title="本地缓存落后 ${p.behind} 个提交">↓${p.behind}</span>` : "");
+}
+
+function homeRow(p, group) {
+  const review = p.pendingPush ? `<button class="st-chip push" data-jump-review="${esc(p.pendingPush.previewId)}" title="打开推送审核">${ico("shield")}待审</button>` : "";
+  const subject = p.lastCommit?.subject || "—";
+  return `<tr data-id="${esc(p.id)}"><td><div class="cell-name">${avatar(p)}<div>` +
+    `<button class="project-link" title="${esc(p.path)}"><b>${p.pinned ? ico("star", "pin-mark") : ""}${esc(p.name)}</b></button>` +
+    `<div class="tags">${(p.tags || []).slice(0, 3).map((t) => tagChip(t, true)).join("")}</div></div></div></td>` +
+    `<td><span class="group-chip" style="--gc:${esc(group.color)}" title="${esc(group.name)}"><span class="group-name">${esc(group.name)}</span></span></td>` +
+    `<td>${p.git ? `<span class="branch" title="${esc(p.branch)}">${ico("branch", "sm")}<code>${esc(p.branch || "—")}</code></span>` : "—"}</td>` +
+    `<td class="st-cell">${homeStatus(p)}${review}</td>` +
+    `<td><div class="ellipsis" title="${esc(subject)}">${esc(subject)}</div>` +
+    (p.lastCommit ? `<div class="muted small" data-commit-time="${Number(p.lastCommit.time)}">${relTime(p.lastCommit.time)}</div>` : "") + "</td>" +
+    `<td class="remote-cell">${remoteCell(p)}</td></tr>`;
+}
+
+function renderHomeTable(filter = S.homeFilter || "all", resetScroll = false) {
+  S.homeFilter = filter;
+  for (const b of $$("#home-cards .home-card")) {
+    const selected = b.dataset.filter === filter;
+    b.classList.toggle("on", selected);
+    b.setAttribute("aria-pressed", String(selected));
+  }
+  const groups = new Map(S.reg.groups.map((g) => [g.id, g]));
+  const group = (p) => groups.get(p.group) || groupOf(p.group);
+  const terms = $("#home-query").value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const rows = (S.homeRows || S.reg.projects).filter((p) => {
+    if (!homeFilters[filter](p)) return false;
+    if (!terms.length) return true;
+    const text = [p.name, p.id, p.path, p.branch, group(p).name, ...(p.tags || [])].join(" ").toLowerCase();
+    return terms.every((q) => text.includes(q));
+  });
+  const order = $("#home-sort").value;
+  if (order !== "recent") rows.sort((a, b) =>
+    (order === "group" && nameOrder.compare(group(a).name, group(b).name)) || nameOrder.compare(a.name, b.name));
+  $("#home-count").textContent = rows.length;
+  const table = $("#home-table");
+  const focused = document.activeElement.closest("#home-table .project-link")?.closest("tr")?.dataset.id;
+  table.innerHTML = `<thead><tr><th>项目名称</th><th>分组</th><th>当前分支</th><th>本地状态与缓存</th><th>最近提交</th><th>远端仓库</th></tr></thead><tbody>` +
+    (rows.length ? rows.map((p) => homeRow(p, group(p))).join("") :
+      `<tr><td colspan="6" class="empty-row">没有符合条件的项目</td></tr>`) + "</tbody>";
+  if (resetScroll) table.parentElement.scrollTop = 0;
+  remoteCells.clear();
+  for (const tr of table.tBodies[0].rows) {
+    if (tr.dataset.id) remoteCells.set(tr.dataset.id, tr.lastElementChild);
+    if (focused && tr.dataset.id === focused) tr.querySelector(".project-link").focus({preventScroll: true});
+  }
+}
+
+$("#home-table").onclick = guard(async (ev) => {
+  const tr = ev.target.closest("tr[data-id]");
+  if (!tr || ev.target.closest(".tag") || (!ev.target.closest("button") && !window.getSelection().isCollapsed)) return;
+  const pid = tr.dataset.id;
+  const review = ev.target.closest("[data-jump-review]");
+  if (review) {
+    const hash = `#${encodeURIComponent(pid)}:push:${review.dataset.jumpReview}`;
+    if (location.hash === hash) await openFromHash();
+    else location.hash = hash;
+    return;
+  }
+  if (ev.target.closest("[data-verify]")) return verifyProjects(S.homeRows.filter((p) => p.id === pid));
+  return selectProject(pid);
+});
+$("#home-query").oninput = $("#home-sort").onchange = () => renderHomeTable(undefined, true);
+$("#home-add").onclick = addDialog;
 $("#btn-home").onclick = guard(async () => {
   if (S.pid && !canLeaveFile()) return;
+  setDrawer(false);
   S.pid = null; S.proj = null; location.hash = ""; $("#project").hidden = true; renderSidebar(); showLanding(true);
 });
 $("#home-refresh").onclick = () => loadHome();
+$("#home-verify").onclick = guard(() => verifyProjects(S.homeRows.filter((p) => p.ahead)));
 $("#home-scan").onclick = () => scanDialog();
 
 /* ---------------- project header: pin, publish, missing folder */
@@ -2125,7 +2192,7 @@ refreshProject = async function () {
   const gi = p.gitInfo;
   const onGitHub = gi.git && /github\.com/.test(gi.remote || "");
   $("#btn-publish").hidden = !gi.git || onGitHub;
-  $("#btn-publish span").textContent = gi.remote ? "另建 GitHub 仓库" : "发布到 GitHub";
+  $("#btn-publish span").textContent = $("#btn-publish").title = gi.remote ? "另建 GitHub 仓库" : "发布到 GitHub";
   if ($("#btn-sync")) $("#btn-sync").hidden = !(gi.git && gi.upstreamRemote && gi.upstreamRemote !== "." && gi.upstreamBranch && gi.behind > 0);
   $("#p-missing").hidden = reg.exists !== false;
   updateProjectPushBadge();
@@ -2288,13 +2355,22 @@ $("#batch-pin").onclick = guard(async () => {
 /* ---------------- command palette: projects + code search across projects */
 const PAL = { mode: "projects", items: [], index: 0, seq: 0, searching: false };
 function openPalette(mode = "projects") {
+  if ($("#dlg").open) return;
+  if ($("#palette").hidden) PAL.trigger = document.activeElement;
   $("#palette").hidden = false;
+  setDrawer(false);
+  $("#sidebar").inert = true;
   setPalMode(mode);
   $("#pal-q").focus(); $("#pal-q").select();
   runPalette();
 }
 function closePalette() {
   $("#palette").hidden = true;
+  $("#sidebar").inert = $("#main").inert = $("#mobile-bar").inert = false;
+  const trigger = PAL.trigger;
+  if (trigger?.checkVisibility?.({visibilityProperty: true}) && trigger !== document.body) trigger.focus();
+  else $(compactNav.matches ? "#mobile-search" : "#btn-palette").focus();
+  PAL.trigger = null;
   clearTimeout(palTimer);
   ++PAL.seq;
   PAL.items = [];
@@ -2302,10 +2378,9 @@ function closePalette() {
 }
 function setPalMode(mode) {
   PAL.mode = mode;
-  $("#pal-mode").textContent = mode === "code" ? "代码" : "项目";
-  $("#pal-mode").classList.toggle("code", mode === "code");
+  for (const button of $$(".pal-mode button")) button.setAttribute("aria-pressed", String(button.dataset.mode === mode));
   $("#pal-opts").hidden = mode !== "code";
-  $("#pal-q").placeholder = mode === "code" ? "在所有项目中搜索代码…  回车搜索" : "项目名、标签、备注…  Tab 切换到代码搜索";
+  $("#pal-q").placeholder = mode === "code" ? "在所有项目中搜索代码…" : "项目名、标签、备注…";
 }
 let palTimer = 0;
 function runPalette(now = false, more = false) {
@@ -2398,6 +2473,14 @@ const choosePal = guard(async (i) => {
   await openFile(it.hit.file, it.hit.line, it.hit.text);
 });
 $("#btn-palette").onclick = () => openPalette();
+$("#pal-close").onclick = closePalette;
+for (const button of $$(".pal-mode button")) {
+  button.onclick = () => {
+    setPalMode(button.dataset.mode);
+    $("#pal-q").focus();
+    runPalette(true);
+  };
+}
 $("#palette").onclick = (e) => { if (e.target.id === "palette") closePalette(); };
 $("#pal-q").oninput = () => runPalette();
 ["#pal-regex", "#pal-case", "#pal-word"].forEach((x) => ($(x).onchange = () => runPalette(true)));
@@ -2405,8 +2488,7 @@ $("#pal-glob").onkeydown = (e) => { if (e.key === "Enter") runPalette(true); };
 $("#pal-glob").oninput = () => runPalette();
 $("#pal-q").onkeydown = (e) => {
   if (e.isComposing || e.keyCode === 229) return;
-  if (e.key === "Escape") { closePalette(); return; }
-  if (e.key === "Tab") { e.preventDefault(); setPalMode(PAL.mode === "code" ? "projects" : "code"); runPalette(true); return; }
+  if (e.key === "Tab" && !e.shiftKey) { e.preventDefault(); setPalMode(PAL.mode === "code" ? "projects" : "code"); runPalette(true); return; }
   if (e.key === "ArrowDown" || e.key === "ArrowUp") {
     e.preventDefault();
     const n = PAL.items.length;
@@ -2425,5 +2507,5 @@ document.addEventListener("keydown", (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); openPalette(); }
   if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "f") { e.preventDefault(); openPalette("code"); }
   if (e.key === "Escape" && !$("#palette").hidden) closePalette();
-  if (e.key === "Escape" && SEL.size && $("#palette").hidden) clearSelection();
+  else if (e.key === "Escape" && SEL.size && $("#palette").hidden && !$("#dlg").open) clearSelection();
 });

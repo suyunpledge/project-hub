@@ -30,18 +30,83 @@ def board_goal(project: dict, sha: str) -> dict:
     return {}
 
 
-def _read_once(project: dict, preview_id: str | None = None, *, status_only: bool = False) -> dict:
-    pid = project["id"]
+def _comparisons(path, tips, sha, **limits):
+    """Compare once per unique remote base, shared by the Agent and the review page."""
+    comparisons = []
+    for tip in dict.fromkeys(tips):
+        try:
+            data = _compare(path, tip, sha, **limits)
+        except core.HubError as exc:
+            data = {"error": f"无法读取此预演的本地提交差异：{exc}"}
+        comparisons.append({"base": tip, **data})
+    return comparisons
+
+
+def preflight(project: dict, path: str, sha: str, tips: list[str | None], urls: list[str],
+              up_to_date: bool, *, source: str) -> dict:
+    """Summarize the pinned changes and the capabilities of this caller without network I/O."""
+    from . import github
+    auth = github.push_auth_info(urls)
+    auth["source"] = source
+    auth["requiresReview"] = source == "mcp" and not auth["agentPushAllowed"]
+    summary = {"authorization": auth, **board_goal(project, sha)}
+    comparisons = _comparisons(path, tips, sha, file_limit=25, commit_limit=8)
+    if len(comparisons) == 1:
+        summary.update({k: v for k, v in comparisons[0].items() if k != "base"})
+    else:
+        for item in comparisons:
+            item["destinations"] = [core._display_url(url) for url, tip in zip(urls, tips) if tip == item["base"]]
+        summary["comparisons"] = comparisons
+    st = core._run_git(path, "--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall")
+    if st.returncode == 0:
+        dirty, count = core._status_page(st.stdout, limit=15)
+        summary.update(
+            hasUncommittedChanges=bool(count),
+            uncommittedCount=count,
+            uncommittedFiles=[d["path"] for d in dirty],
+        )
+    else:
+        summary["worktreeError"] = "未能读取未提交改动。"
+    if up_to_date:
+        summary["nextAction"] = "noop"
+        summary["guidance"] = "远端目标分支已是该提交，无需重复推送。"
+    elif auth["requiresReview"]:
+        summary["nextAction"] = "request_human_review"
+        summary["guidance"] = "请将 reviewUrl 交给审核人；桌面尚未启动时，用 desktopArguments 打开。"
+    elif source == "cli":
+        summary["nextAction"] = "confirm_or_review"
+        summary["guidance"] = "命令行按本机 Git 凭据推送。核对目标后，仅需传项目和 --preview-id。GitHub 授权状态适用于 MCP Agent。"
+    else:
+        summary["nextAction"] = "confirm_or_review"
+        summary["guidance"] = ("核对 preflight 提交和文件范围无误后，若用户已要求直接推送，可传入 pushArguments 执行；"
+                               "若需人工审核，请将 reviewUrl 交给审核人；桌面尚未启动时，用 desktopArguments 打开。")
+    return summary
+
+
+def lookup(pid: str, preview_id: str | None) -> tuple[dict | None, dict | None]:
+    """Resolve an active ID or its closed receipt, without caching the full history."""
+    saved = core.active_preview_snapshot(pid, preview_id)
+    if saved or preview_id is None:
+        return saved, None
     reg = core.load_registry()
     _, saved = core._find_preview(reg, pid, preview_id)
+    if saved:
+        return saved, None
+    history = reg.get("pushPreviewHistory", {}).get(pid, [])
+    return None, next((row for row in reversed(history) if row.get("previewId") == preview_id), None)
+
+
+def _read_once(project: dict, preview_id: str | None = None, *, status_only: bool = False) -> dict:
+    pid = project["id"]
+    saved, receipt = lookup(pid, preview_id)
     if not saved:
         if preview_id is None:
             return {"project": pid, "status": "empty"}
-        for receipt in reversed(reg.get("pushPreviewHistory", {}).get(pid, [])):
-            if receipt["previewId"] == preview_id:
-                return {"project": pid, **receipt}
+        if receipt:
+            return {"project": pid, **receipt}
         raise core.HubError("该项目没有此预演编号，请核对项目和编号。", code="preview_unknown")
     summary = {k: saved[k] for k in ("project", "previewId", "branch", "remote", "target", "sha")}
+    summary.update(push_preview.audit(saved))
     if "replacesPreviewId" in saved:
         summary["replacesPreviewId"] = saved["replacesPreviewId"]
     expires = saved.get("createdAt", 0) + core.PREVIEW_TTL
@@ -59,13 +124,7 @@ def _read_once(project: dict, preview_id: str | None = None, *, status_only: boo
         summary["delivery"] = delivery
     if status_only:
         return summary
-    comparisons = []
-    for tip in dict.fromkeys(saved["tips"]):
-        try:
-            data = _compare(project["path"], tip, saved["sha"])
-        except core.HubError as exc:
-            data = {"error": f"无法读取此预演的本地提交差异：{exc}"}
-        comparisons.append({"base": tip, **data})
+    comparisons = _comparisons(project["path"], saved["tips"], saved["sha"])
     return {**summary, **push_preview.handoff(saved), **board_goal(project, saved["sha"]),
             "destinations": push_preview.destination_plan(saved), "comparisons": comparisons}
 
@@ -86,8 +145,7 @@ def _start_probe(project, token):
 
     def inspect():
         try:
-            _, saved = core._find_preview(core.load_registry(), project["id"], token)
-            saved = saved or {}
+            saved = core.active_preview_snapshot(project["id"], token) or {}
             error = None
             if saved.get("previewId") == token and not saved.get("attempted") and not saved.get("stale"):
                 error = push_conflict.inspect(project, saved)
@@ -139,6 +197,6 @@ def read(project: dict, preview_id: str | None = None, *, status_only: bool = Fa
             next_conflict_probe = now + 3.0
         time.sleep(min(0.45, max(0, deadline - time.monotonic())))
         # Pending previews are immutable. Read full receipts only when this ID changes state.
-        active = core.active_preview_summary(pid)
+        active = core.active_preview_summary(pid, preview_id=preview_id)
         if not active or active["previewId"] != preview_id or active["status"] != "pending":
             current = _read_once(project, preview_id, status_only=True)

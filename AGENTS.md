@@ -113,6 +113,13 @@ Hub 在提交成功后从 Git 提交对象读取实际改动的路径（含删�
 
 ## 2.1 推送已提交的分支
 
+仅有 `hub_catalog`、`hub_search`、`hub_info`、`hub_organize` 时，当前连接仅供整理。已接入的开发连接
+（`mcp --workflow`）提供提交和按编号推送。用 `hub_status` 核对工作区，按 `ref` 传递项目。
+总览的 `ahead` 和 `behind` 使用本地缓存。按需传 `hub_overview(verifyAhead=true)` 核实缓存领先项目，
+逐项查看 `remoteCheck`。指定项目、分支或目标时使用 `hub_remote_status`，可传 `branch`、`remote` 和 `to`。
+检查 `verified` 和 `destinations`，`mixed` 需要逐地址判断。出现 `diverged`、`behind` 或 `unknown` 时，
+先处理分叉、落后或连接问题。已有待推提交时，可用核实结果中的 `nextPreviewArguments` 绑定 SHA 和目标预演。
+
 已初始化的 MCP 会话成功预演后会自动观察自己的待审核编号，约每 5 秒核对一次本地分支及各推送地址。
 本地提交、目标分支或地址变化，或工作树出现未解决的合并时，Agent 会收到 `notifications/message`，
 其中 `params.data.type` 为 `push_conflict`。检查事件中的项目、编号和目标，按 `locations` 打开对应文件。
@@ -123,8 +130,10 @@ Hub 在提交成功后从 Git 提交对象读取实际改动的路径（含删�
 
 ```
 python hub.py info <项目> --json
+python hub.py remote-status <项目> -b agent/feature-x --remote origin --json
 python hub.py push <项目> -b agent/feature-x --remote origin --dry-run --expect-sha <sha> --json
 python hub.py push-review <项目> --preview-id <上一步的previewId> --status-only --wait 30 --json
+python hub.py push-history <项目> --limit 10 --json
 python hub.py push <项目> --preview-id <上一步的previewId> --json
 ```
 
@@ -139,6 +148,15 @@ python hub.py push <项目> --preview-id <上一步的previewId> --json
 先核对这两个提交，再决定要发布哪一个。
 等待人工审核时，把预演返回的 `reviewArguments` 原样传给 `hub_push_review`，即可只读查询状态和回执。
 正式推送时，项目和编号足以定位当次预演的分支、远端和目标分支。显式传入这些参数时仍会逐项核对。
+也可保留与原预演一致的 `expectedSha` 和 `expectedDestination`。传错参数时先核对编号，禁止去掉校验后直接重发。
+以 `preflight.nextAction` 和 `authorization.requiresReview` 判断下一步。命令行使用本机 Git 凭据，
+MCP 的 GitHub 授权不足时应交付审核链接。`previewSource`、`lastAttemptSource`、`closedBy` 分别表示预演、
+最近尝试和结束操作的入口，值为 `cli`、`mcp` 或 `review`，不代表个人身份。
+`attemptCount` 按正式执行计数，同次多地址推送计一次。只读补记回执不增加次数。
+用 `hub_push_history` 查看各分支的活动预演和最多 64 条历史回执。旧回执可能缺少入口和时间信息。
+核对任务对应的项目、分支、SHA、目标地址和原编号，避免把其他 Agent 的最新预演当成本次任务的授权。
+部分 HTTPS 握手故障会在尚未执行推送钩子时重试一次，使用本次 Git 进程的连接参数。
+回执未确认时优先使用 `retryArguments` 沿用原编号核实，不要直接发起新推送。
 遇到 `reason=argument_mismatch` 时，通过 `reviewArguments` 核对原编号，确认目标正确后可沿用该编号。
 `--dry-run` 连接远端进行 Git 预演，返回的 `pushUrls`、`target` 和 `sha` 可用于核对。
 `remoteTips` 按推送地址的顺序列出目标分支的提交，`null` 表示分支尚不存在。
@@ -158,7 +176,7 @@ Agent 可用 `python hub.py push-review <项目> --preview-id <编号> --json` �
 重新预演并检查新编号列出的待推地址。被替代的旧编号仍能查到当时的结果。
 正式推送时传回 `previewId`，可以确保多个 Agent 使用各自核对过的结果。每个项目按分支各保留一份预演，完成推送后消费该编号；不同分支的预演互不替代。
 同一项目的预演和正式推送按顺序执行。项目有待推送的预演时，必须传入自己收到的编号。
-省略编号会得到 `preview_id_required`。项目空闲且没有待执行预演时，仍可直接推送。
+省略编号会得到 `preview_id_required`。开发连接始终要求编号。命令行和完整 MCP 连接在项目空闲且没有待执行预演时仍支持直接推送。
 遇到 `push_busy`，请等当前操作结束后用原参数重试。
 断线或 Agent 退出后，请保留原命令及 `--preview-id` 重试。正式推送开始前，Hub 先在本机登记本次尝试。
 Agent 退出后，仍在执行写入的本地 Git 进程继续持有项目锁，Git 退出时系统自动释放锁。

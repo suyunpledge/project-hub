@@ -13,7 +13,6 @@ import re
 import shlex
 import shutil
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -23,10 +22,13 @@ from copy import deepcopy
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-from . import push_lock, push_preview, reflog
+from . import push_delivery, push_lock, push_preview, reflog
 from .errors import HubError
-from .runtime import (ANSI, CLEAN_SUMMARY, ERROR_HINT, NO_WINDOW, PROBLEM_PATTERNS, WIN,
-                      Run, _LogDiagnostics, _rel, parse_problems, run_once)
+from .runtime import NO_WINDOW, WIN, _rel, run_once
+# Keep the original core API available to callers after extracting the runner.
+from .runtime import (ANSI as ANSI, CLEAN_SUMMARY as CLEAN_SUMMARY, ERROR_HINT as ERROR_HINT,
+                      PROBLEM_PATTERNS as PROBLEM_PATTERNS, Run as Run,
+                      _LogDiagnostics as _LogDiagnostics, parse_problems as parse_problems)
 
 ROOT = Path(__file__).resolve().parent.parent
 # An installed copy (marker written by the installer) keeps its data outside the program folder,
@@ -98,6 +100,7 @@ def load_registry() -> dict:
 
 
 def save_registry(reg: dict) -> None:
+    global _catalog_version
     with _reg_lock:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         if REGISTRY_FILE.exists():  # keep the previous good version as a fallback
@@ -111,10 +114,12 @@ def save_registry(reg: dict) -> None:
         for attempt in range(20):  # Windows: a reader may briefly hold the file open
             try:
                 os.replace(tmp, REGISTRY_FILE)
+                _catalog_version = None
                 return
             except PermissionError:
                 time.sleep(0.05 * (attempt + 1))
         os.replace(tmp, REGISTRY_FILE)
+        _catalog_version = None
 
 
 # Search and UI polling only need project metadata. Keep one private projection, keyed
@@ -130,6 +135,7 @@ def _project_catalog() -> dict:
         try:
             st = REGISTRY_FILE.stat()
         except FileNotFoundError:
+            _catalog_version = None
             _catalog_previews = {}
             return _default_registry()
         version = (REGISTRY_FILE, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
@@ -194,12 +200,20 @@ def _delete_preview(reg: dict, pid: str, branch: str) -> None:
         all_previews.pop(pid, None)
 
 
-def active_preview_summary(pid: str, *, warm_only: bool = False) -> dict | None:
+def active_preview_snapshot(pid: str, preview_id: str | None) -> dict | None:
+    """Read one isolated snapshot for observers. Mutations still use the locked registry."""
+    with _reg_lock:
+        _project_catalog()
+        _, saved = _find_preview({"pushPreviews": _catalog_previews}, pid, preview_id)
+        return deepcopy(saved)
+
+
+def active_preview_summary(pid: str, *, preview_id: str | None = None, warm_only: bool = False) -> dict | None:
     """Return lightweight metadata for an active (non-expired) push preview, if any."""
     with _reg_lock:
         if not warm_only:
             _project_catalog()
-        _, saved = _find_preview({"pushPreviews": _catalog_previews}, pid)
+        _, saved = _find_preview({"pushPreviews": _catalog_previews}, pid, preview_id)
         return _preview_summary(pid, saved)
 
 
@@ -209,12 +223,14 @@ def _preview_summary(pid: str, saved: dict | None) -> dict | None:
     status = "stale" if saved.get("stale") else ("reconcile" if saved.get("attempted") else "pending")
     expires = None if saved.get("attempted") else saved.get("createdAt", 0) + PREVIEW_TTL
     return {**{k: saved[k] for k in ("previewId", "branch", "remote", "target", "sha")},
-            "createdAt": saved.get("createdAt"), "expiresAt": expires, "status": status,
+            **push_preview.audit(saved), "expiresAt": expires, "status": status,
             "reviewFragment": f"#{quote(pid, safe='')}:push:{saved['previewId']}"}
 
 
 def push_history(pid: str, limit: int = 20) -> dict:
     """Return active preview summary and recent archived push receipts for ``pid``."""
+    if type(limit) is not int:
+        raise HubError("历史回执数量需要整数。", code="invalid_history_limit")
     reg = load_registry()
     history = list(reversed(reg.get("pushPreviewHistory", {}).get(pid, [])))[: max(1, limit)]
     _, latest = _find_preview(reg, pid)
@@ -707,19 +723,34 @@ def start_network_finalizer(receipt):
 
 
 @contextmanager
-def git_environment(extra: dict | None):
+def git_environment(extra: dict | None, *, deadline: float | None = None):
     """Add environment variables to every git call made by this thread (e.g. push credentials).
     Values go through the environment, never the command line, so they don't show in process lists."""
     previous = getattr(_git_extra, "env", None)
+    previous_deadline = getattr(_git_extra, "deadline", None)
+    if deadline is not None:
+        _git_extra.deadline = min(previous_deadline, deadline) if previous_deadline is not None else deadline
     _git_extra.env = {**(previous or {}), **(extra or {})}
     try:
         yield
     finally:
         _git_extra.env = previous
+        _git_extra.deadline = previous_deadline
+
+
+def git_read_settings() -> tuple[dict, float | None]:
+    """Snapshot Git overrides for read workers, never repository locks or write callbacks."""
+    return dict(getattr(_git_extra, "env", None) or {}), getattr(_git_extra, "deadline", None)
 
 
 def _run_git(path: str, *args: str, env: dict | None = None,
              input: str | None = None, lock_fd: int | None = None, timeout: float | None = None) -> subprocess.CompletedProcess:
+    deadline = getattr(_git_extra, "deadline", None)
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired("git", 0)
+        timeout = remaining if timeout is None else min(remaining, timeout)
     full_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C.UTF-8",
                 **(getattr(_git_extra, "env", None) or {}), **(env or {})}
     # A disconnected Git process preparing only a private index/immutable objects
@@ -887,23 +918,25 @@ def push_project(project: dict, branch: str | None, remote: str | None, target: 
                  expected_destination: str | None = None) -> dict:
     if dry_run and preview_id is not None:
         raise HubError("预演时请移除 previewId；确认原编号时请移除 dryRun。", code="push_mode_conflict")
-    if expected_destination is not None and not dry_run:
-        raise HubError("expectedDestination 用于预演，正式推送请使用预演编号。", code="push_mode_conflict")
-    if expected_sha is not None:
-        if not dry_run:
-            raise HubError("expectedSha 用在预演阶段；正式推送请使用该次预演编号。", code="push_mode_conflict")
-        if not isinstance(expected_sha, str) or not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", expected_sha):
-            raise HubError("请使用提交回执中的完整 SHA。", code="invalid_expected_sha")
+    if not dry_run and preview_id is None and (expected_destination is not None or expected_sha is not None):
+        raise HubError("请先用 dryRun 预演，正式推送需要传回该次预演编号。", code="push_mode_conflict")
+    if expected_sha is not None and (not isinstance(expected_sha, str)
+                                     or not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", expected_sha)):
+        raise HubError("请使用提交回执中的完整 SHA。", code="invalid_expected_sha")
     if use_preview_target:
         _require_preview_id(preview_id)
     from . import github  # local import: github imports core
     with _project_push_lock(project["id"], wait=dry_run or preview_id is not None) as fd, \
             git_environment(github.push_env(project["path"])):
         try:
+            source = "mcp" if agent_push else "review" if use_preview_target else "cli"
             return _push_project_locked(project, branch, remote, target, dry_run, preview_id, fd, expected_sha,
-                                        agent_push, expected_destination)
+                                        agent_push, expected_destination, source=source)
         except HubError as exc:
-            if "conflict" in exc.details:  # Replay the recorded observation without probing Git again.
+            if preview_id and exc.details.get("code") in ("push_outcome_unknown", "push_receipt_failed"):
+                exc.details["retryArguments"] = {"project": "id:" + project["id"], "previewId": preview_id}
+            if "conflict" in exc.details or exc.details.get("reason") == "argument_mismatch":
+                # A replay or a mismatched request is not a new Git observation.
                 raise
             from . import push_conflict
             push_conflict.attach(project, exc, preview_id)
@@ -946,13 +979,13 @@ def decline_preview(pid: str, preview_id: str, note: str) -> dict:
                              code=delivery.get("code", "push_outcome_unknown"), hint=hint,
                              project=pid, previewId=preview_id, sha=saved["sha"], status="reconcile")
             if delivery.get("destinations"):
-                raise _destination_error(error, delivery["destinations"])
+                raise push_delivery.destination_error(error, delivery["destinations"])
             raise error
         with transaction() as reg:
             branch, current_saved = _find_preview(reg, pid, preview_id)
             if not current_saved or not branch:
                 raise _stale_preview(["preview_id"], {"project": pid, "previewId": preview_id})
-            receipt = _record_preview(reg, {**saved, "reviewNote": note.strip()}, "declined")
+            receipt = _record_preview(reg, {**saved, "reviewNote": note.strip(), "closedBy": "review"}, "declined")
             _delete_preview(reg, pid, branch)
     return {"project": pid, **receipt}
 
@@ -960,6 +993,7 @@ def decline_preview(pid: str, preview_id: str, note: str) -> dict:
 def _record_preview(reg: dict, snapshot: dict, status: str) -> dict:
     history = reg.setdefault("pushPreviewHistory", {}).setdefault(snapshot["project"], [])
     receipt = {k: snapshot[k] for k in ("previewId", "sha", "remote", "target", "branch", "pushUrls")}
+    receipt.update(push_preview.audit(snapshot), closedAt=time.time())
     for key in ("replacesPreviewId", "supersededBy"):
         if key in snapshot:
             receipt[key] = snapshot[key]
@@ -1032,12 +1066,20 @@ def _pending_preview(pid: str, preview_id: str | None, branch: str | None = None
                    reason=reason, hint=hint, project=pid, previewId=preview_id)
 
 
-def _set_push_attempt(saved: dict, *, attempted: bool, delivery: dict | None = None) -> None:
+def _set_push_attempt(saved: dict, *, attempted: bool, delivery: dict | None = None,
+                      start_source: str | None = None, failure: str | None = None, transport_retried=False) -> None:
     try:
         with transaction() as reg:
             branch, pending = _find_preview(reg, saved["project"], saved["previewId"])
             if not pending or not branch:
                 raise _stale_preview(["preview_id"], saved)
+            if start_source:
+                pending.update(attemptCount=pending.get("attemptCount", 0) + 1, lastAttemptAt=time.time(),
+                               lastAttemptSource=start_source)
+            if failure:
+                pending["lastFailureCode"] = failure
+            if transport_retried:
+                pending["transportRetried"] = True
             if attempted:
                 pending["attempted"] = True
                 if delivery is not None:
@@ -1057,7 +1099,8 @@ def _finish_push(saved: dict, context: dict, *, recovered: bool = False) -> dict
             branch, pending = _find_preview(reg, saved["project"], saved["previewId"])
             if not pending or not branch:
                 raise _stale_preview(["preview_id"], saved)
-            receipt = _record_preview(reg, {**saved, **context, "recovered": recovered}, "pushed")
+            receipt = _record_preview(reg, {**pending, **context, "recovered": recovered,
+                                            "closedBy": context.get("source")}, "pushed")
             _delete_preview(reg, saved["project"], branch)
         return receipt
     except OSError as exc:
@@ -1065,102 +1108,15 @@ def _finish_push(saved: dict, context: dict, *, recovered: bool = False) -> dict
                        code="push_receipt_failed", **context) from exc
 
 
-_DESTINATION_LABELS = {
-    "at_target": "已到达目标提交，跳过推送", "pending": "待推送", "pushed": "推送成功",
-    "rejected": "推送被拒", "unknown": "结果待确认", "changed": "预演状态已变化",
-    "not_attempted": "本次未推送",
-}
-
-
-def format_destinations(rows: list[dict]) -> str:
-    lines = []
-    for row in rows:
-        label = (f"响应中断，已只读核实目标提交 {row['remoteTip'][:12]}" if row.get("verifiedAfterDisconnect")
-                 else _DESTINATION_LABELS[row["status"]])
-        if row.get("lastPushStatus") and row["status"] == "at_target":
-            label = "已只读核实远端收到"
-        if row.get("lastPushStatus") == "not_attempted" and row["status"] != "not_attempted":
-            label += "（上次未推送）"
-        line = f"  {row['url']}  {label}"
-        if row["status"] == "changed" and "previewTip" in row and "remoteTip" in row:
-            before = (row["previewTip"] or "分支不存在")[:12]
-            now = (row["remoteTip"] or "分支不存在")[:12]
-            line += f"  预演时 {before}，当前 {now}"
-        if row.get("error"):
-            line += f"  {row['error']}"
-        lines.append(line)
-    return "\n".join(lines)
-
-
-def _read_destinations(path: str, urls: list[str], context: dict, expected: list | None,
-                       *, recovering: bool = False, timeout: float | None = None) -> list[dict]:
-    ref = "refs/heads/" + context["target"]
-    rows = []
-    for index, url in enumerate(urls):
-        row = {"url": context["pushUrls"][index], "status": "unknown"}
-        if expected is not None:
-            row["previewTip"] = expected[index]
-        rows.append(row)
-        # The read must reach the reviewed push address, including when fetch URL rewrites exist.
-        resolved = _run_git(path, "ls-remote", "--get-url", "--", url)
-        if resolved.returncode or resolved.stdout.decode("utf-8", "replace").rstrip("\r\n") != url:
-            row["error"] = "读取地址与推送地址不一致"
-            continue
-        probe = _run_git(path, "ls-remote", "--refs", "--", url, ref, timeout=timeout)
-        if probe.returncode:
-            row["error"] = "无法读取目标分支"
-            continue
-        tip = next((line.split("\t")[0] for line in probe.stdout.decode("utf-8", "replace").splitlines()
-                    if line.endswith("\t" + ref)), None)
-        row["remoteTip"] = tip
-        row["status"] = "at_target" if tip == context["sha"] else "pending"
-        if expected is not None and tip != expected[index] and not (recovering and tip == context["sha"]):
-            row["status"] = "changed"
-    return rows
-
-
-def _destination_error(error: HubError, rows: list[dict], *, attempted_preview: dict | None = None) -> HubError:
-    if error.details.get("code") == "preview_stale" and not error.details.get("dryRun"):
-        rows = [{**row, "status": "not_attempted"} if row["status"] == "pending" else row for row in rows]
-    if attempted_preview and len(rows) > 1:
-        delivery = {"destinations": rows, "code": error.details["code"], "hint": error.details.get("hint") or str(error)}
-        _set_push_attempt(attempted_preview, attempted=True, delivery=delivery)
-    return HubError(f"{error}\n{format_destinations(rows)}", **{**error.details, "destinations": rows})
-
-
-def _reconcile_push(path: str, urls: list[str], saved: dict, context: dict) -> bool:
-    rows = _read_destinations(path, urls, context, saved["tips"], recovering=True)
-    delivery = saved.get("delivery", {})
-    for row, prior in zip(rows, delivery.get("destinations", [])):
-        row["lastPushStatus"] = prior.get("lastPushStatus", prior["status"])
-        confirmed = (prior.get("lastConfirmedTip") == saved["sha"] or prior["status"] in ("pushed", "at_target")
-                     or row["lastPushStatus"] in ("pushed", "at_target"))
-        # A mirror can return to its pre-push tip after it acknowledged the write.
-        # Preserve both observations, including across a retry where the mirror is offline.
-        if confirmed or row["status"] == "at_target":
-            row["lastConfirmedTip"] = saved["sha"]
-        if confirmed and "remoteTip" in row and row["remoteTip"] != saved["sha"]:
-            row.update(status="changed", error=f"该地址曾确认收到 {saved['sha'][:12]}，现已离开该提交。")
-    if rows and all(r["status"] == "at_target" for r in rows):
-        context["destinations"] = rows
-        return True
-    tips = [r.get("remoteTip") for r in rows]
-    if delivery.get("code") == "preview_stale" or any(r["status"] == "changed" for r in rows):
-        raise _destination_error(_stale_preview(["remote_tip"], {**context, "remoteTips": tips}), rows,
-                                 attempted_preview=saved)
-    if any(r["status"] == "unknown" for r in rows):
-        raise _destination_error(HubError("上次推送结果待确认，请恢复访问后用原预演编号重试。",
-                                          code="push_outcome_unknown", **context), rows, attempted_preview=saved)
-    if tips == saved["tips"]:
-        return False
-    hint = "请重新预演，再用新编号补推剩余地址。"
-    error = HubError(f"经只读核对，部分地址已达到预演提交 {saved['sha'][:12]}。本次没有推送。{hint}",
-                     code="push_partially_applied", hint=hint, remoteTips=tips, **context)
-    raise _destination_error(error, rows, attempted_preview=saved)
+# Preserve the established core entry points used by sync and conflict reporting.
+format_destinations = push_delivery.format_destinations
+_read_destinations = push_delivery.read_destinations
+_reconcile_push = push_delivery.reconcile
 
 
 def _send_push(path: str, url: str, context: dict, *, simulate: bool, guarded: bool,
-               expected: list | None, config: list[str], lock_fd: int | None) -> tuple[bool, str | None]:
+               expected: list | None, config: list[str], lock_fd: int | None,
+               configured_hashes: list[str] | None = None) -> tuple[bool, str | None]:
     remote, sha, target = context["remote"], context["sha"], context["target"]
     args = [*config, "-c", f"remote.{remote}.mirror=false", "push", "--porcelain", "--no-follow-tags",
             "--recurse-submodules=no"]
@@ -1172,27 +1128,37 @@ def _send_push(path: str, url: str, context: dict, *, simulate: bool, guarded: b
     if guarded:
         hooks = Path(path) / git(path, "rev-parse", "--git-path", "hooks").strip()
         snapshot = {**context, "urlHashes": [push_preview.url_hash(url)]}
-        with push_preview.observe(hooks, snapshot, expected) as (hook_config, log, hook_result):
+        hook_env = {}
+        if configured_hashes is not None:
+            snapshot["configuredUrlHashes"] = configured_hashes
+            # Only the observer needs to see through the per-mirror -c pushurl override.
+            env, _ = git_read_settings()
+            hook_env["HUB_ORIGINAL_GIT_PARAMETERS"] = env.get("GIT_CONFIG_PARAMETERS", os.getenv("GIT_CONFIG_PARAMETERS", ""))
+        with git_environment(hook_env), push_preview.observe(hooks, snapshot, expected) as (hook_config, log, hook_result):
             result = _run_git(path, *hook_config, *args, lock_fd=lock_fd)
+            if result.returncode and not log.exists() and not hook_result.exists():
+                from .remote_state import tls_options
+                fallback = tls_options(url, result.stderr)
+                # An observed hook means Git could already have sent the update.
+                # Never replay that operation here, even if the error mentions TLS.
+                if (fallback and b"fatal: unable to access" in result.stderr.lower()
+                        and not result.stdout.strip() and (simulate or expected is not None)):
+                    result = _run_git(path, *fallback, *hook_config, *args, lock_fd=lock_fd)
+                    context["transportRetried"] = True
             observations = [json.loads(line) for line in log.read_text("utf-8").splitlines()] if log.exists() else []
-            changed_urls = None
             if hook_result.exists():
                 statuses = hook_result.read_text("utf-8", errors="replace").splitlines()
                 if statuses:
                     hook_status = statuses[0]
-                    if hook_status == "push_urls":
-                        changed_urls = [_display_url(item) for item in statuses[1:] if item]
         changes = list(dict.fromkeys(key for obs in observations for key in obs["changes"]))
         if hook_status in ("local_sha", "push_urls") and hook_status not in changes:
             changes.append(hook_status)
         if changes or (not result.returncode and len(observations) != 1):
             changes = changes or ["push_urls"]
             stale = dict(context)
-            if "push_urls" in changes and len(context["pushUrls"]) == 1:
-                if changed_urls is None:
-                    current = git(path, "remote", "get-url", "--push", "--all", "--", remote, check=False)
-                    changed_urls = [_display_url(item) for item in current.splitlines()]
-                stale.update(previewUrls=context["pushUrls"], pushUrls=changed_urls)
+            if "push_urls" in changes:
+                current = git(path, "remote", "get-url", "--push", "--all", "--", remote, check=False)
+                stale.update(previewUrls=context["pushUrls"], pushUrls=[_display_url(u) for u in current.splitlines()])
             if "local_sha" in changes:
                 actual = git(path, "rev-parse", "--verify", "--quiet", "refs/heads/" + context["branch"], check=False).strip()
                 stale.update(previewSha=sha, sha=actual)
@@ -1261,139 +1227,9 @@ def _send_push(path: str, url: str, context: dict, *, simulate: bool, guarded: b
 
 
 
-def _check_destinations(path: str, urls: list[str], context: dict, expected: list | None) -> list[dict]:
-    rows = _read_destinations(path, urls, context, expected)
-    if any(row["status"] == "changed" for row in rows):
-        raise _destination_error(_stale_preview(["remote_tip"], context), rows)
-    if any(row["status"] == "unknown" for row in rows):
-        raise _destination_error(HubError("无法核对所有推送地址，请恢复读取权限或连接后重试。本次没有推送。",
-                                          code="push_outcome_unknown", **context), rows)
-    return rows
-
-
-def _push_multiple(path: str, urls: list[str], context: dict, saved: dict | None,
-                   lock_fd: int) -> tuple[bool, list]:
-    expected = saved["tips"] if saved else None
-    rows = _check_destinations(path, urls, context, expected)
-    tips = [row["remoteTip"] for row in rows]
-    first_index = {}
-    for i, url in enumerate(urls):
-        first_index.setdefault(url, i)
-    pending = [i for i in first_index.values() if rows[i]["status"] == "pending"]
-    remote = context["remote"]
-    configs = {}
-    for i in pending:
-        # Keep the real remote name, transport settings and hook arguments, but replace its URL
-        # list for just this Git process. Verify the effective destination before any transfer.
-        key = f"remote.{remote}.pushurl"
-        config = ["-c", key + "=", "-c", key + "=" + urls[i]]
-        effective = git(path, *config, "remote", "get-url", "--push", "--all", "--", remote).splitlines()
-        if effective != [urls[i]]:
-            rows[i].update(status="unknown", error="Git 未能单独选中此推送地址")
-            raise _destination_error(HubError("无法将此 Git 推送限定到单个地址，请检查 Git 版本和 URL 重写配置。",
-                                              code="push_url_selection_failed", **context), rows)
-        configs[i] = config
-
-    # Validate every pending destination before writing to the first. Skipped destinations
-    # have only their target ref read; neither receive-pack nor pre-push runs for them.
-    passes = [True, False] if saved else [context["dryRun"]]
-    for simulate in passes:
-        failures = []
-        if not simulate and saved and pending:
-            # A skipped mirror or an earlier checked candidate may have moved during the dry runs.
-            rows = _check_destinations(path, urls, context, expected)
-        for i in pending:
-            row = rows[i]
-            if not simulate and saved:
-                # Journal before Git can write. After a crash only the active address is uncertain.
-                progress = []
-                for url in urls:
-                    index = first_index[url]
-                    item = rows[index].copy()
-                    if index == i:
-                        item.update(status="unknown")
-                        item.pop("remoteTip", None)
-                    elif item["status"] == "pending":
-                        item["status"] = "not_attempted"
-                    progress.append(item)
-                _set_push_attempt(saved, attempted=True, delivery={"destinations": progress})
-            try:
-                up_to_date, observed = _send_push(path, urls[i], context, simulate=simulate, guarded=True,
-                                                  expected=None if simulate and not saved else [tips[i]],
-                                                  config=configs[i], lock_fd=None if simulate else lock_fd)
-            except HubError as exc:
-                code = exc.details.get("code")
-                status = "rejected" if code in ("push_rejected", "non_fast_forward") else "unknown"
-                if code == "preview_stale":
-                    status = "changed"
-                row.update(status=status, error=str(exc))
-                # A ref race may surface as a generic refusal or a lost acknowledgement.
-                uncertain = code == "push_outcome_unknown"
-                check_failed_write = not simulate and (code == "push_rejected" or uncertain)
-                stop = status == "changed" or uncertain
-                if check_failed_write or (stop and "remote_tip" in exc.details.get("changes", ())):
-                    selected = {**context, "pushUrls": [row["url"]]}
-                    latest, = _read_destinations(path, [urls[i]], selected, [tips[i]], recovering=uncertain)
-                    row.pop("remoteTip", None)
-                    if "remoteTip" in latest:
-                        row["remoteTip"] = latest["remoteTip"]
-                        if uncertain and latest["status"] == "at_target":
-                            row.update(status="at_target", verifiedAfterDisconnect=True)
-                            row.pop("error", None)
-                        elif check_failed_write and latest["status"] == "changed":
-                            row["status"] = "changed"
-                            # Keep Git's diagnostic; the new group-level retry advice supersedes the old one.
-                            row["error"] = str(exc).partition("\n")[2]
-                            exc = _stale_preview(["remote_tip"], context)
-                            stop = True
-                    else:
-                        row["error"] += " " + latest["error"]
-                        stop = True
-                elif status in ("unknown", "changed") and not simulate:
-                    row.pop("remoteTip", None)
-                failures.append(exc)
-                if stop:
-                    break
-            else:
-                if simulate and not saved:
-                    tips[i] = observed
-                    row.update(status="at_target" if up_to_date else "pending", remoteTip=observed)
-                elif not simulate:
-                    row.update(status="at_target" if up_to_date else "pushed", remoteTip=context["sha"])
-        for i, url in enumerate(urls):
-            source = first_index[url]
-            if i != source:
-                rows[i] = rows[source].copy()
-                tips[i] = tips[source]
-                if rows[i]["status"] == "pushed":
-                    rows[i]["status"] = "at_target"
-        # The last reply can be lost after every destination already reached the requested SHA.
-        if failures and not all(r["status"] in ("pushed", "at_target") for r in rows):
-            if not simulate:
-                for row in rows:
-                    if row["status"] == "pending":
-                        row["status"] = "not_attempted"
-            error = failures[-1]
-            if error.details.get("code") == "preview_stale":
-                if saved and not simulate and not any(r["status"] in ("pushed", "unknown") or
-                                                      r.get("verifiedAfterDisconnect") for r in rows):
-                    _set_push_attempt(saved, attempted=False)
-                    raise _destination_error(error, rows)
-            elif not simulate and any(r["status"] == "unknown" for r in rows):
-                hint = ("部分推送结果待确认，请恢复访问后用原预演编号重试，Hub 会先只读核对各地址。"
-                        if saved else "部分推送结果待确认，请先核对各地址的目标分支。")
-                error = HubError(hint, code="push_outcome_unknown", hint=hint, **context)
-            elif not simulate and any(r["status"] in ("at_target", "pushed") for r in rows):
-                hint = "部分地址已达到目标提交，本次推送已停止。请核对各地址后重新预演，补推剩余地址。"
-                error = HubError(hint, code="push_partially_applied", hint=hint, **context)
-            raise _destination_error(error, rows, attempted_preview=saved if not simulate else None)
-    context["destinations"] = rows
-    return all(r["status"] == "at_target" and not r.get("verifiedAfterDisconnect") for r in rows), tips
-
-
 def _push_project_locked(project: dict, branch: str | None, remote: str | None, target: str | None,
                          dry_run: bool, preview_id: str | None, lock_fd: int, expected_sha: str | None,
-                         agent_push: bool = False, expected_destination: str | None = None) -> dict:
+                         agent_push: bool = False, expected_destination: str | None = None, *, source="cli") -> dict:
     path = project["path"]
     pid = project["id"]
     if dry_run:
@@ -1404,6 +1240,11 @@ def _push_project_locked(project: dict, branch: str | None, remote: str | None, 
         effective_branch = branch or git(path, "branch", "--show-current", check=False).strip() or None
         saved = _pending_preview(pid, None, branch=effective_branch)
     if saved:
+        if expected_sha is not None and expected_sha.lower() != saved["sha"]:
+            raise HubError("指定提交与预演编号不符，本次未推送。请核对原回执的编号和提交。",
+                           code="unexpected_local_sha", project=pid, reason="argument_mismatch",
+                           branch=saved["branch"], previewId=preview_id, expectedSha=expected_sha,
+                           actualSha=saved["sha"], reviewArguments=push_preview.handoff(saved)["reviewArguments"])
         supplied = {"branch": branch, "remote": remote, "target": target}
         changes = [field for field, value in supplied.items() if value is not None and value != saved[field]]
         if changes:
@@ -1420,40 +1261,25 @@ def _push_project_locked(project: dict, branch: str | None, remote: str | None, 
     if not branch:
         raise HubError("当前为 detached HEAD，请用 -b 指定本地分支")
     target = target or branch
-    for name in (branch, target):
-        git(path, "check-ref-format", f"refs/heads/{name}")
+    validate_push_refs(path, branch, target)
     sha = git(path, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}", check=False).strip()
-    context = {"project": pid, "branch": branch, "target": target, "sha": sha, "dryRun": dry_run}
+    context = {"project": pid, "branch": branch, "target": target, "sha": sha, "dryRun": dry_run, "source": source}
     if saved:
         context["previewId"] = saved["previewId"]
-    if expected_sha is not None and sha != expected_sha.lower():
+    if dry_run and expected_sha is not None and sha != expected_sha.lower():
         raise HubError(f"分支 {branch} 的当前提交为 {sha or '（无提交）'}，与预期 {expected_sha} 不符。"
                        "请核对提交记录后再预演。", code="unexpected_local_sha", project=pid,
                        branch=branch, expectedSha=expected_sha, actualSha=sha or None)
     if not sha and not saved:
         raise HubError(f"本地分支不存在或尚无提交：{branch}")
-    remotes, remote = resolve_push_remote(path, branch, remote)
-    if not remotes:
-        if saved:
-            raise _stale_preview(["remote"], context)
-        raise HubError(f"项目 {project['id']} 还没有配置 Git 远端，请先配置推送地址",
-                       code="no_remotes", availableRemotes={}, **context)
-    if saved and remote not in remotes:
-        raise _stale_preview(["remote"], {**context, "remote": remote, "previewRemote": saved["remote"]})
-    if remote not in remotes:
-        choices = remote_targets(path, remotes)
-        options = "\n".join(f"  {name} → {', '.join(urls)}" for name, urls in choices.items())
-        reason = f"找不到远端「{remote}」" if remote else "有多个远端且没有默认推送目标"
-        raise HubError(f"项目 {project['id']} {reason}，请核对地址并用 --remote 选择：\n{options}",
-                       code="unknown_remote" if remote else "remote_required", remote=remote,
-                       availableRemotes=choices, **context)
+    remote = select_push_remote(project, branch, remote, context=context, saved=saved)
     urls = git(path, "remote", "get-url", "--push", "--all", "--", remote).splitlines()
-    context["destinationFingerprint"] = _check_destination(remote, target, urls, expected_destination)
     context.update(remote=remote, pushUrls=[_display_url(url) for url in urls])
     hashes = [push_preview.url_hash(url) for url in urls]
-    snapshot = {**context, "urlHashes": hashes}
     if saved and saved["urlHashes"] != hashes:
         raise _stale_preview(["push_urls"], {**context, "previewUrls": saved["pushUrls"]})
+    context["destinationFingerprint"] = _check_destination(remote, target, urls, expected_destination)
+    snapshot = {**context, "urlHashes": hashes}
     if saved and saved.get("attempted"):
         reviewed = {**context, "sha": saved["sha"]}
         if _reconcile_push(path, urls, saved, reviewed):
@@ -1471,21 +1297,24 @@ def _push_project_locked(project: dict, branch: str | None, remote: str | None, 
         raise HubError("工作树仍有未解决的合并冲突，请先处理列出的文件。", code="unmerged_files",
                        locations=locations, **context)
     if len(urls) > 1:
-        up_to_date, tips = _push_multiple(path, urls, context, saved, lock_fd)
+        up_to_date, tips = push_delivery.push_multiple(path, urls, context, saved, lock_fd)
     else:
         if saved:
-            _set_push_attempt(saved, attempted=True)
+            _set_push_attempt(saved, attempted=True, start_source=source)
         try:
             up_to_date, tip = _send_push(path, urls[0], context, simulate=dry_run, guarded=bool(dry_run or saved or agent_push),
                                          expected=saved["tips"] if saved else None, config=[],
                                          lock_fd=None if dry_run else lock_fd)
         except HubError as exc:
-            if saved and exc.details.get("code") in ("preview_stale", "push_rejected", "non_fast_forward"):
-                _set_push_attempt(saved, attempted=False)
+            code = exc.details.get("code")
+            if saved and code in ("preview_stale", "push_rejected", "non_fast_forward", "push_outcome_unknown"):
+                _set_push_attempt(saved, attempted=code == "push_outcome_unknown", failure=code,
+                                  transport_retried=context.get("transportRetried"))
             raise
         tips = [tip]
     if dry_run:
-        snapshot.update(tips=tips, previewId=uuid.uuid4().hex, createdAt=time.time())
+        snapshot.update(tips=tips, previewId=uuid.uuid4().hex, createdAt=time.time(), previewSource=source,
+                        **push_preview.audit(context))
         with transaction() as reg:
             if not any(p["id"] == pid and p["path"] == path for p in reg["projects"]):
                 raise _stale_preview(["preview_id"], context)
@@ -1498,8 +1327,9 @@ def _push_project_locked(project: dict, branch: str | None, remote: str | None, 
             previewId=snapshot["previewId"],
             remoteTips=snapshot["tips"],
             plan=push_preview.destination_plan(snapshot),
-            preflight=_build_preflight_summary(project, path, branch, sha, tips, urls, up_to_date),
+            preflight=_build_preflight_summary(project, path, branch, sha, tips, urls, up_to_date, source=source),
             expiresAt=snapshot["createdAt"] + PREVIEW_TTL,
+            **push_preview.audit(snapshot),
             **push_preview.handoff(snapshot),
         )
     else:
@@ -1518,6 +1348,14 @@ def _check_destination(remote, target, urls, expected):
     return fingerprint
 
 
+def validate_push_refs(path: str, branch: str, target: str) -> None:
+    """Validate the source and destination once each, including same-name pushes."""
+    for name in ((branch,) if branch == target else (branch, target)):
+        if (not name or not isinstance(name, str) or "\0" in name
+                or _run_git(path, "check-ref-format", "refs/heads/" + name).returncode):
+            raise HubError("请选择有效的本地分支和目标分支。", code="invalid_branch")
+
+
 def resolve_push_remote(path: str, branch: str | None, remote: str | None) -> tuple[list[str], str | None]:
     """Return ``(remotes, resolved_remote)`` using Git's standard push remote precedence."""
     remotes = git(path, "remote", check=False).splitlines()
@@ -1525,53 +1363,48 @@ def resolve_push_remote(path: str, branch: str | None, remote: str | None) -> tu
         return remotes, remote
     b = branch or git(path, "branch", "--show-current", check=False).strip()
     if b:
-        for key in (f"branch.{b}.pushRemote", "remote.pushDefault", f"branch.{b}.remote"):
-            candidate = git(path, "config", "--get", key, check=False).strip()
+        # Read all three precedence levels in one Git process. Git canonicalizes
+        # section/key case but preserves the branch's spelling. Last value wins.
+        settings = _run_git(path, "config", "--null", "--get-regexp",
+                            r"^(branch\..*\.(pushremote|remote)|remote\.pushdefault)$")
+        if settings.returncode not in (0, 1):
+            raise HubError("无法读取 Git 默认推送配置，请检查仓库配置后重试。", code="remote_config_failed")
+        names = {}
+        for entry in settings.stdout.decode("utf-8", "replace").split("\0"):
+            key, _, value = entry.partition("\n")
+            names[key] = value.strip()
+        for key in (f"branch.{b}.pushremote", "remote.pushdefault", f"branch.{b}.remote"):
+            candidate = names.get(key)
             if candidate:
                 return remotes, candidate
     resolved = "origin" if "origin" in remotes else remotes[0] if len(remotes) == 1 else None
     return remotes, resolved
 
 
+def select_push_remote(project, branch, remote, *, context=None, saved=None) -> str:
+    """Apply identical selection and ambiguity checks to inspect, push and sync."""
+    path, pid = project["path"], project["id"]
+    remotes, selected = resolve_push_remote(path, branch, remote)
+    if selected in remotes:
+        return selected
+    context = context or {"project": pid, "branch": branch}
+    if saved:
+        raise _stale_preview(["remote"], {**context, "remote": selected, "previewRemote": saved["remote"]})
+    if not remotes:
+        raise HubError(f"项目 {pid} 还没有配置 Git 远端，请先配置推送地址",
+                       code="no_remotes", availableRemotes={}, **context)
+    choices = remote_targets(path, remotes)
+    options = "\n".join(f"  {name} → {', '.join(urls)}" for name, urls in choices.items())
+    reason = f"找不到远端「{selected}」" if selected else "有多个远端且没有默认推送目标"
+    raise HubError(f"项目 {pid} {reason}，请核对地址并用 --remote 选择：\n{options}",
+                   code="unknown_remote" if selected else "remote_required", remote=selected,
+                   availableRemotes=choices, **context)
+
+
 def _build_preflight_summary(project: dict, path: str, branch: str, sha: str,
-                             tips: list[str | None], urls: list[str], up_to_date: bool) -> dict:
-    """Assemble local-only preflight context for an Agent push dry-run without network I/O."""
-    from . import github, push_review
-    auth = github.push_auth_info(urls)
-    summary: dict = {"authorization": auth, **push_review.board_goal(project, sha)}
-    comparisons = []
-    for base in dict.fromkeys(tips):
-        try:
-            change = push_review._compare(path, base, sha, file_limit=25, commit_limit=8)
-        except HubError as exc:
-            change = {"error": str(exc)}
-        comparisons.append({"base": base, "destinations": [_display_url(u) for u, tip in zip(urls, tips)
-                                                           if tip == base], **change})
-    if len(comparisons) == 1:
-        summary.update(change)
-    else:
-        summary["comparisons"] = comparisons
-    st = _run_git(path, "--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall")
-    if st.returncode == 0:
-        dirty, count = _status_page(st.stdout, limit=15)
-        summary.update(
-            hasUncommittedChanges=bool(count),
-            uncommittedCount=count,
-            uncommittedFiles=[d["path"] for d in dirty],
-        )
-    else:
-        summary["worktreeError"] = "未能读取未提交改动。"
-    if up_to_date:
-        summary["nextAction"] = "noop"
-        summary["guidance"] = "远端目标分支已是该提交，无需重复推送。"
-    elif not auth["agentPushAllowed"]:
-        summary["nextAction"] = "request_human_review"
-        summary["guidance"] = "请将 reviewUrl 交给审核人；桌面尚未启动时，用 desktopArguments 打开。"
-    else:
-        summary["nextAction"] = "confirm_or_review"
-        summary["guidance"] = ("核对 preflight 提交和文件范围无误后，若用户已要求直接推送，可传入 pushArguments 执行；"
-                               "若需人工审核，请将 reviewUrl 交给审核人；桌面尚未启动时，用 desktopArguments 打开。")
-    return summary
+                             tips: list[str | None], urls: list[str], up_to_date: bool, *, source="mcp") -> dict:
+    from .push_review import preflight
+    return preflight(project, path, sha, tips, urls, up_to_date, source=source)
 
 
 def _apply_sync_worktree(wt: str, branch: str, old: str, new: str) -> None:
@@ -1620,18 +1453,8 @@ def sync_branch(project: dict, branch: str | None = None, remote: str | None = N
     if not branch:
         raise HubError("当前为 detached HEAD，请用 -b 指定要同步的本地分支")
     target = from_branch or branch
-    for name in (branch, target):
-        git(path, "check-ref-format", f"refs/heads/{name}")
-    remotes, remote = resolve_push_remote(path, branch, remote)
-    if not remotes:
-        raise HubError(f"项目 {pid} 还没有配置 Git 远端", code="no_remotes", availableRemotes={}, project=pid, branch=branch)
-    if remote not in remotes:
-        choices = remote_targets(path, remotes)
-        options = "\n".join(f"  {name} → {', '.join(urls)}" for name, urls in choices.items())
-        reason = f"找不到远端「{remote}」" if remote else "有多个远端且没有默认目标"
-        raise HubError(f"项目 {pid} {reason}，请用 --remote 选择：\n{options}",
-                       code="unknown_remote" if remote else "remote_required",
-                       remote=remote, availableRemotes=choices, project=pid, branch=branch)
+    validate_push_refs(path, branch, target)
+    remote = select_push_remote(project, branch, remote)
     from . import github
     temp_ref = f"refs/hub-sync/{uuid.uuid4().hex}"
     with _project_push_lock(pid, wait=True), git_environment(github.push_env(path)):
@@ -1838,7 +1661,7 @@ def git_info(path: str, *, change_offset=0, change_limit=None) -> dict:
             "upstreamRemote": upstream_remote, "upstreamBranch": upstream_branch,
             "changes": changes, "changeCount": total, "changeOffset": change_offset,
             "nextChangeOffset": change_offset + len(changes) if changes and change_offset + len(changes) < total else None,
-            "remote": remote,
+            "remote": _display_url(remote), "trackingSource": "local",
             "ahead": int(counts.get("ahead", 0)), "behind": int(counts.get("behind", 0))}
 
 

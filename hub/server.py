@@ -95,9 +95,8 @@ def api_get(path: str, q: dict) -> object:
     if parts == ["github"]:
         return github.status(verify=one("verify", "1") == "1")
     if parts == ["mcp-config"]:
-        from . import mcp_server
-        return mcp_server.config_snippets(sys.executable.replace("pythonw.exe", "python.exe"),
-                                          str(core.ROOT / "hub.py"))
+        from . import agent_profiles
+        return agent_profiles.config_snippets(workflow=one("workflow") == "1")
     if len(parts) >= 2 and parts[0] == "projects":
         proj = _project(parts[1])
         root = proj["path"]
@@ -190,6 +189,9 @@ def api_post(path: str, body: dict) -> object:
                 return _change_runtime(proj, action, body)
         proj = _project(parts[1])
         root, action = proj["path"], parts[2]
+        if action == "remote-status":
+            from . import remote_state
+            return remote_state.inspect(proj, body.get("branch"), body.get("remote"), body.get("to"))
         if action == "confirm-push":
             return core.push_project(proj, None, None, None, False, body.get("previewId"), use_preview_target=True)
         if action == "decline-push":

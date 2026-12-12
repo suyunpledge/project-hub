@@ -87,6 +87,32 @@ $catalogConfig = (Resolve-Path .\hub\plugin_assets\swe_catalog_ollama.yaml).Path
 python -m sweagent run --config $catalogConfig --problem_statement.text="查找 Project Hub，告诉我登记的路径和标签"
 ```
 
+### 接入提交、推送和审核
+
+在「Agent」中选择「复制开发连接 MCP 配置」，或按客户端选择下面的命令。开发连接 `project-hub-workflow` 绑定当前登记库。它包含项目整理、总览、远端核实、Git 状态、提交、留言板、推送及审核查询。运行命令、改写分支历史和创建 GitHub 仓库等工具仅在完整连接中提供。
+
+```powershell
+python hub.py mcp-config --workflow                  # 打印 Claude Code、Codex 和通用 JSON 配置
+python hub.py codex-plugin --workflow --install      # 安装独立的 Codex 开发插件
+python hub.py local-agents --workflow                # 仅检测支持的本机 MCP 客户端
+python hub.py local-agents --workflow --agent "WorkBuddy" --install
+```
+
+原有整理连接、个人技能和 SWE-agent 容器权限保持不变。开发连接需要用预演编号确认推送，向 GitHub 正式推送仍受 Project Hub 的 Agent 授权限制。移除时删除客户端中的 `project-hub-workflow` 服务。Codex 插件可用 `codex plugin remove project-hub-workflow@project-hub-workflow-local` 移除。
+
+### 核实推送目标
+
+总览默认只读本地状态。「缓存领先」和「缓存落后」反映本地跟踪分支的记录。点击「核实领先项目」批量查询，或在任意已配置远端的分支旁点击「核实远端」。核实使用实际推送地址，逐个显示分叉、同步、分支缺失或读取失败的情况。需要补读历史时使用临时仓库，保留工作区、本地引用和 `FETCH_HEAD`。
+
+同一轮核实只读取一次相同的地址。多地址查询共用最多 4 个工作线程，结果按配置顺序显示，超时地址标为「未能核实」。正式推送会重新核对，再按顺序写入。如果项目的 `pre-push` 钩子改动了多地址列表，Hub 会停止推送并提示重新预演。逐地址回执保留已经成功的结果，重新预演时会跳过仍在目标提交上的地址。
+
+```powershell
+python hub.py overview --verify-ahead --json
+python hub.py remote-status id:project-hub --remote origin --to main --json
+```
+
+未连接、超时或历史不完整时会标明未核实。已核实仅代表查询时的结果，推送时仍会检查预演绑定的提交和目标。
+
 ### 连接完整 MCP 服务
 
 在 Agent 中注册完整 MCP 服务器（GitHub 对话框里可一键复制）：
@@ -95,8 +121,8 @@ python -m sweagent run --config $catalogConfig --problem_statement.text="查找 
 hub mcp-config     # 输出带本机实际路径的 Claude Code 命令、Codex 配置和通用 JSON
 ```
 
-MCP 工具：`hub_catalog` `hub_organize` `hub_search` `hub_grep` `hub_overview` `hub_info` `hub_status` `hub_commit` `hub_check`
-`hub_run` `hub_push` `hub_push_review` `hub_sync` `hub_board` `hub_board_record` `github_status` `github_create_repo` `github_publish_project`。
+MCP 工具：`hub_catalog` `hub_organize` `hub_search` `hub_grep` `hub_overview` `hub_remote_status` `hub_info` `hub_status` `hub_commit` `hub_check`
+`hub_run` `hub_push` `hub_push_review` `hub_push_history` `hub_sync` `hub_board` `hub_board_record` `github_status` `github_create_repo` `github_publish_project`。
 Agent 提交后可直接用回执中的 `nextPreviewArguments` 预演指定提交。推送遇到分叉时，恢复回执会绑定本地提交、远端、目标分支和推送地址；同步前或重新预演时发现目标已经变化，Hub 会停下来提示核对。
 多个 Agent 同时提交时，Hub 会按 Git 仓库协调写入。Agent 可传 `expectedHead` 和文件列表来保护自己的编辑基线；其他 Agent 只改了不同文件时可继续提交，文件重叠时打回，回执给出冲突文件、行号和对方的提交（含其留言目标）。含未解决冲突标记的文件会被拒收。重复执行可用 `ifChanged` 获取无改动回执。
 网络工程使用 `--request-id` 或 MCP 的 `requestId` 标识一笔提交。遇到 Git 锁时，回执会指出具体路径。待写入者结束或管理员确认并处理遗留锁后，按原编号和原参数重试。Hub 会核实已成功的提交。对明确指定文件且已有候选的非检出分支请求，若期间分支只向前推进且无人改动所选路径，Hub 会从原快照补交，保留工作区里的后续编辑。桌面提交页会保留待核对的请求。详见 [网络共享上的提交与恢复](AGENTS.md#在网络共享上提交)。

@@ -91,7 +91,7 @@ def attach(project, error, preview_id=None):
     d["conflict"] = event
     path = project["path"]
     try:
-        _, saved = core._find_preview(core.load_registry(), project["id"], preview_id) if preview_id else (None, None)
+        saved = core.active_preview_snapshot(project["id"], preview_id) if preview_id else None
         saved = saved or {}
         if code == "unmerged_files":
             event["locations"] = d["locations"]
@@ -170,7 +170,8 @@ def inspect(project, saved):
             rows = delivery.get("destinations", [])
             if delivery.get("code") != "preview_stale" or not any(row.get("status") == "changed" for row in rows):
                 return None
-            err = core._stale_preview(["remote_tip"], {**ctx, "destinations": rows})
+            from . import push_delivery
+            err = push_delivery.recorded_conflict(delivery, {**ctx, "destinations": rows})
             attach(project, err, saved["previewId"])
             return err
         actual = core.git(path, "rev-parse", "--verify", "--quiet", "refs/heads/" + branch, check=False).strip()

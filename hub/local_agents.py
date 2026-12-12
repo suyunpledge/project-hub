@@ -8,10 +8,10 @@ import re
 import shutil
 import tempfile
 
-from .agent_plugin import catalog_command
 from . import core
+from .agent_profiles import CATALOG, WORKFLOW
 
-NAME = "project-hub-catalog"
+NAME = CATALOG.name
 # Only target existing user profiles. A general-purpose chat client or a repository
 # with a similarly named file is not evidence of a dedicated agent installation.
 MCP_PROFILES = (
@@ -60,12 +60,16 @@ def _unique(pairs):
     return data
 
 
+def _profile(cmd):
+    return WORKFLOW if cmd[-1] == WORKFLOW.flag else CATALOG
+
+
 def _entry(style, cmd, servers):
     basic = {"command": cmd[0], "args": cmd[1:]}
     if style == "local":
         return {"type": "local", "command": cmd, "enabled": True}
     if style == "copilot":
-        return {"type": "local", **basic, "tools": ["hub_catalog", "hub_search", "hub_info", "hub_organize"]}
+        return {"type": "local", **basic, "tools": list(_profile(cmd).tools)}
     if style == "transport":
         return {**basic, "transport": "stdio"}
     if style == "cline" and any(isinstance(v, dict) and isinstance(v.get("transport"), dict) for v in servers.values()):
@@ -86,15 +90,16 @@ def _json_config(raw, route, style, cmd):
     if not isinstance(servers, dict):
         raise ValueError("MCP 配置格式与已知版本不同")
     entry = _entry(style, cmd, servers)
-    if NAME in servers:
-        if servers[NAME] == entry:
+    service = _profile(cmd).name
+    if service in servers:
+        if servers[service] == entry:
             return raw
         raise ValueError("同名服务已有不同配置，请核对登记库或启动命令")
     # Keep comments in other formats out of this writer. Preserve every existing
     # byte in JSON, including indentation, BOM, unrelated credentials and ordering.
     separator = "," if servers else ""
-    servers[NAME] = entry
-    fragment = json.dumps(NAME) + ": " + json.dumps(entry, ensure_ascii=False) + separator
+    servers[service] = entry
+    fragment = json.dumps(service) + ": " + json.dumps(entry, ensure_ascii=False) + separator
     return _insert_json(raw, source, doc, route.split(".")[-1], "{", fragment)
 
 
@@ -138,13 +143,14 @@ def _toml_config(raw, cmd):
     servers = tomllib.loads(source).get("mcp_servers")
     if not isinstance(servers, dict):
         raise ValueError("没有找到 mcp_servers")
-    if NAME in servers:
-        if servers[NAME] == entry:
+    service = _profile(cmd).name
+    if service in servers:
+        if servers[service] == entry:
             return raw
         raise ValueError("同名服务已有不同配置，请核对登记库或启动命令")
-    lines = ["", f"[mcp_servers.{NAME}]", *[f"{k} = {json.dumps(v, ensure_ascii=False)}" for k, v in entry.items()], ""]
+    lines = ["", f"[mcp_servers.{service}]", *[f"{k} = {json.dumps(v, ensure_ascii=False)}" for k, v in entry.items()], ""]
     suffix = ("\r\n" if "\r\n" in source else "\n").join(lines)
-    if tomllib.loads(source + suffix)["mcp_servers"][NAME] != entry:
+    if tomllib.loads(source + suffix)["mcp_servers"][service] != entry:
         raise ValueError("生成的 TOML 无法复核")
     return raw + suffix.encode("utf-8")
 
@@ -229,7 +235,12 @@ def _publish(path, before, content):
         temp.unlink(missing_ok=True)
 
 
-def connect(*, install=False, home=None, roaming=None, local=None, hermes=None):
+def connect(*, install=False, home=None, roaming=None, local=None, hermes=None, workflow=False, agent=None):
+    if agent is not None and (not workflow or not agent.strip()):
+        raise core.HubError("--agent 需要配合 --workflow 使用，请指定客户端全名。", code="invalid_agent")
+    if workflow and install and not agent:
+        raise core.HubError("用 local-agents --workflow 查看候选，再用 --agent 指定要启用开发工具的客户端。",
+                            code="agent_required")
     home = Path.home() if home is None else Path(home)
     roaming = Path(roaming or os.environ.get("APPDATA") or home / "AppData/Roaming")
     local = Path(local or os.environ.get("LOCALAPPDATA") or home / "AppData/Local")
@@ -240,11 +251,12 @@ def connect(*, install=False, home=None, roaming=None, local=None, hermes=None):
             return roaming / path[9:]
         return home / path
 
-    cmd = catalog_command()
-    skill = skill_content(cmd)
+    cmd = (WORKFLOW if workflow else CATALOG).command()
     rows = []
 
     def configure(name, path, mode, transform):
+        if agent and name.casefold() != agent.strip().casefold():
+            return
         row = {"agent": name, "path": str(path), "mode": mode}
         rows.append(row)
         try:
@@ -267,7 +279,7 @@ def connect(*, install=False, home=None, roaming=None, local=None, hermes=None):
         if path.is_file():
             route = spec[0] if spec else "mcpServers"
             style = spec[1] if len(spec) > 1 else "basic"
-            configure(name, path, "mcp", lambda raw: _json_config(raw, route, style, cmd))
+            configure(name, path, "mcp", lambda raw, r=route, s=style: _json_config(raw, r, s, cmd))
     step = home / ".stepcode/config.toml"
     if step.is_file():
         configure("StepCode", step, "mcp", lambda raw: _toml_config(raw, cmd))
@@ -288,6 +300,12 @@ def connect(*, install=False, home=None, roaming=None, local=None, hermes=None):
                                                    and isinstance(t.get("command"), str) for t in existing):
                 configure("Docker Agent / " + path.stem, path, "mcp", lambda raw: _docker_config(raw, cmd))
 
+    if workflow:
+        if agent and not rows:
+            raise core.HubError("未找到指定的 MCP 客户端，请用 local-agents --workflow 核对名称。",
+                                code="agent_not_found")
+        return rows
+    skill = skill_content(cmd)
     for name, marker, location in SKILL_PROFILES:
         if resolve(marker).exists():
             configure(name, resolve(location) / NAME / "SKILL.md", "skill", lambda _: skill)
