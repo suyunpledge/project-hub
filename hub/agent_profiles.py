@@ -22,7 +22,10 @@ class Profile:
         python = Path(sys.executable)
         if python.name.lower() == "pythonw.exe" and python.with_name("python.exe").is_file():
             python = python.with_name("python.exe")
-        cmd = [str(python), str(core.ROOT / "hub.py"), "--data", str(core.DATA_DIR.resolve()), "mcp"]
+        # A registered client must still work if this PC's Python is later removed.
+        host = core.ROOT / "HubCli.exe"
+        cmd = [str(host)] if core.INSTALLED and host.is_file() else [str(python), str(core.ROOT / "hub.py")]
+        cmd.extend(["--data", str(core.DATA_DIR.resolve()), "mcp"])
         if self.flag:
             cmd.append(self.flag)
         return cmd

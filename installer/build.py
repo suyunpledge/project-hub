@@ -1,24 +1,27 @@
 """Build dist/ProjectHub-Setup-<version>.exe — a self-contained Windows installer.
 
-    python installer/build.py            # uses installer/cache/python-*-embed-amd64.zip
-    python installer/build.py --download # fetch the Python runtime from python.org first
+    python installer/build.py --runtime-cache <another project's downloads>
+    python installer/build.py --download  # download missing archives, verify every digest
 
-The installer bundles: the app (hub/, hub.py, docs), the official Python embeddable runtime,
-ProjectHub.exe (launcher) and hub.cmd (CLI shim for agents). It is compiled with the C#
-compiler that ships with Windows (.NET Framework 4.x), so no installer toolkit is required.
+The C# launchers and setup use .NET Framework. Only the build host needs a C compiler.
 """
 from __future__ import annotations
 
 import argparse
-import hashlib
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
-import urllib.request
+import tempfile
 import zipfile
 from pathlib import Path
+
+if __package__:
+    from . import runtimes
+else:
+    import runtimes
 
 # CI consoles (GitHub Actions on Windows) default to cp1252, which cannot print Chinese.
 for _stream in (sys.stdout, sys.stderr):
@@ -30,11 +33,6 @@ ROOT = HERE.parent
 CACHE = HERE / "cache"
 BUILD = HERE / "build"
 DIST = ROOT / "dist"
-
-PY_VERSION = "3.12.10"
-PY_ZIP = f"python-{PY_VERSION}-embed-amd64.zip"
-PY_URL = f"https://www.python.org/ftp/python/{PY_VERSION}/{PY_ZIP}"
-PY_SHA256 = "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3"
 
 APP_FILES = ["hub.py", "README.md", "AGENTS.md", "LICENSE"]
 
@@ -53,112 +51,126 @@ def csc() -> str:
     sys.exit("找不到 .NET Framework 4 的 csc.exe（Windows 10/11 自带）")
 
 
-def fetch_runtime(download: bool) -> Path:
-    z = CACHE / PY_ZIP
-    if not z.exists():
-        if not download:
-            sys.exit(f"缺少 {z}。运行 python installer/build.py --download 从 python.org 下载。")
-        CACHE.mkdir(parents=True, exist_ok=True)
-        print(f"下载 {PY_URL}")
-        urllib.request.urlretrieve(PY_URL, z)
-    digest = hashlib.sha256(z.read_bytes()).hexdigest()
-    if digest != PY_SHA256:
-        z.unlink()
-        sys.exit(f"{PY_ZIP} 的 SHA-256 不匹配（{digest}），已删除。请重新下载。")
-    return z
-
-
-def verify_signature(exe: Path) -> None:
-    """The runtime's python.exe must carry a valid Python Software Foundation signature."""
-    ps = (f"$s=Get-AuthenticodeSignature -LiteralPath '{exe}';"
+def verify_signature(exe: Path, publisher: str) -> None:
+    """Check the publisher of each pinned Windows runtime before executing it."""
+    ps = ("$s=Get-AuthenticodeSignature -LiteralPath $env:HUB_SIGNATURE_FILE;"
           "Write-Output ($s.Status.ToString()+'|'+$s.SignerCertificate.Subject)")
     # Prefer PowerShell 7. Windows PowerShell started from pwsh (GitHub Actions) inherits pwsh's
     # PSModulePath and then cannot load its own Microsoft.PowerShell.Security module — clear it.
     shell = shutil.which("pwsh") or "powershell"
     env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+    env["HUB_SIGNATURE_FILE"] = str(exe)
     r = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True,
                        text=True, encoding="utf-8", errors="replace", env=env)
     out = r.stdout.strip()
     status, _, subject = out.partition("|")
     if not status:
-        # The check itself could not run. The archive already matched the pinned SHA-256 above,
-        # so the runtime is the genuine python.org build; report why instead of failing blindly.
         sys.exit(f"{exe.name} 签名检查无法执行（{shell}）：{r.stderr.strip()[-800:] or '无输出'}")
-    if status != "Valid" or "Python Software Foundation" not in subject:
+    if status != "Valid" or subject.split(",")[0] != "CN=" + publisher:
         sys.exit(f"{exe.name} 签名无效：{out}")
     print(f"签名有效：{subject.split(',')[0]}")
 
 
-def stage_runtime(zip_path: Path, dest: Path) -> None:
-    with zipfile.ZipFile(zip_path) as z:
-        z.extractall(dest)
-    verify_signature(dest / "python.exe")
-    pth = next(dest.glob("python*._pth"))
-    lines = pth.read_text("utf-8").splitlines()
-    # make the app folder importable (`import hub`) — paths are relative to the ._pth file
-    if "..\\app" not in lines:
-        lines.insert(1, "..\\app")
-    pth.write_text("\n".join(lines) + "\n", "utf-8")
-
-
 def stage_app(dest: Path) -> None:
-    shutil.copytree(ROOT / "hub", dest / "hub", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    shutil.copytree(ROOT / "hub", dest / "hub",
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.dll"))
     for name in APP_FILES:
         if (ROOT / name).exists():
             shutil.copy2(ROOT / name, dest / name)
 
 
-def compile_cs(source: Path, out: Path, *, target: str, icon: Path, resources: list[tuple[Path, str]] = ()) -> None:
-    args = [csc(), "/nologo", "/optimize+", f"/target:{target}", f"/out:{out}", f"/win32icon:{icon}",
+def compile_cs(source: Path, out: Path, *, target: str, icon: Path, resources=(), define=None) -> None:
+    args = [csc(), "/nologo", "/platform:x64", "/optimize+", f"/target:{target}", f"/out:{out}", f"/win32icon:{icon}",
             "/r:System.dll", "/r:System.Drawing.dll", "/r:System.Windows.Forms.dll",
             "/r:System.IO.Compression.dll", "/r:System.IO.Compression.FileSystem.dll"]
     args += [f"/resource:{path},{name}" for path, name in resources]
-    args.append(str(source))
+    if define:
+        args.append("/define:" + define)
+    args.extend([str(source), str(HERE / "RuntimeHost.cs")])
     r = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if r.returncode:
         sys.exit(f"编译 {source.name} 失败：\n{r.stdout}\n{r.stderr}")
 
 
 def zip_dir(src: Path, out: Path) -> None:
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for f in sorted(src.rglob("*")):
             if f.is_file():
                 z.write(f, f.relative_to(src).as_posix())
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--download", action="store_true", help="从 python.org 下载 Python 运行时")
-    a = ap.parse_args()
+def smoke_test(payload, native):
+    command = payload / "app" / "HubCli.exe"
+    env = {**os.environ, "PROJECT_HUB_RUNTIME": "bundled", "PROJECT_HUB_NATIVE": "1",
+           "PROJECT_HUB_DATA": str(payload.parent / "test-data"),
+           "PATH": os.pathsep.join([os.environ["SystemRoot"], os.path.join(os.environ["SystemRoot"], "System32")])}
+    for option in (["--help"], ["environment", "--json"]):
+        r = subprocess.run([command, *option], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=45, env=env)
+        if r.returncode or r.stderr:
+            sys.exit(f"打包后的程序自检失败：\n{r.stdout}\n{r.stderr}")
+        if option[0] == "--help":
+            if any(cmd not in r.stdout for cmd in ("mcp", "push-review", "sync")):
+                sys.exit("安装负载缺少必要命令。")
+        else:
+            report = json.loads(r.stdout)
+            for name, release in runtimes.RELEASES.items():
+                item = report["tools"][name]
+                if item["source"] != "bundled" or item["version"] != release["version"]:
+                    sys.exit(f"内置 {name} 自检失败：{item}")
+            if report["nativeStatus"] != native:
+                sys.exit("状态分页模块自检失败。")
+            print("离线自检通过", {k: t["version"] for k, t in report["tools"].items() if t["source"] == "bundled"})
+
+
+def assemble(work: Path, archives, native: bool) -> Path:
     ver = version()
     icon = ROOT / "hub" / "static" / "icon.ico"
-    runtime_zip = fetch_runtime(a.download)
-
-    shutil.rmtree(BUILD, ignore_errors=True)
-    payload = BUILD / "payload"
-    stage_runtime(runtime_zip, payload / "runtime")
-    stage_app(payload / "app")
-    (payload / "hub.cmd").write_bytes(b'@echo off\r\n"%~dp0runtime\\python.exe" "%~dp0app\\hub.py" %*\r\n')
+    payload = work / "payload"
+    runtime = payload / "runtime"
+    app = payload / "app"
+    runtimes.stage(archives, runtime)
+    verify_signature(runtime / "python.exe", "Python Software Foundation")
+    verify_signature(runtime / "git/cmd/git.exe", "Johannes Schindelin")
+    verify_signature(runtime / "node/node.exe", "OpenJS Foundation")
+    stage_app(app)
+    (app / ".installed").write_text(ver, encoding="ascii")
+    if native:
+        runtimes.compile_native(HERE / "native/status.c", app / "hub/status-win-x64.dll")
+    (payload / "hub.cmd").write_bytes(b'@echo off\r\n"%~dp0app\\HubCli.exe" %*\r\n@exit /b %errorlevel%\r\n')
+    compile_cs(HERE / "Launcher.cs", app / "HubCli.exe", target="exe", define="HUB_CLI", icon=icon)
     compile_cs(HERE / "Launcher.cs", payload / "ProjectHub.exe", target="winexe", icon=icon)
-
-    # smoke test the staged app with the bundled runtime before packaging
-    r = subprocess.run([str(payload / "runtime" / "python.exe"), str(payload / "app" / "hub.py"), "--help"],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if r.returncode or any(command not in r.stdout for command in ("mcp", "push-review", "sync")):
-        sys.exit(f"打包后的程序无法用内置 Python 运行：\n{r.stdout}\n{r.stderr}")
-
-    zip_dir(payload, BUILD / "payload.zip")
-    setup_src = BUILD / "Setup.cs"
+    setup_src = work / "Setup.cs"
     setup_src.write_text(re.sub(r'Version = "[^"]+"', f'Version = "{ver}"',
                                 (HERE / "Setup.cs").read_text("utf-8")), "utf-8")
-    DIST.mkdir(exist_ok=True)
-    out = DIST / f"ProjectHub-Setup-{ver}.exe"
+    # A standalone uninstaller avoids keeping another copy of the entire payload.
+    compile_cs(setup_src, payload / "Uninstall.exe", target="winexe", define="UNINSTALL", icon=icon)
+    smoke_test(payload, native)
+    archive = work / "payload.zip"
+    zip_dir(payload, archive)
+    out = work / f"ProjectHub-Setup-{ver}.exe"
     compile_cs(setup_src, out, target="winexe", icon=icon,
-               resources=[(BUILD / "payload.zip", "payload.zip"), (ROOT / "hub" / "static" / "icon.png", "logo.png")])
-    digest = hashlib.sha256(out.read_bytes()).hexdigest()
-    # LF endings so `sha256sum -c` works too (write_text would produce CRLF on Windows)
-    (DIST / f"{out.name}.sha256").write_bytes(f"{digest}  {out.name}\n".encode())
-    print(f"完成：{out}  ({out.stat().st_size / 1048576:.1f} MB)\nSHA-256 {digest}")
+               resources=[(archive, "payload.zip"), (ROOT / "hub/static/icon.png", "logo.png")])
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--download", action="store_true", help="从清单的官方地址下载缺失的运行时")
+    ap.add_argument("--runtime-cache", type=Path, action="append", default=[], help="只读复用其他工程的下载缓存，可重复")
+    ap.add_argument("--no-native", action="store_true", help="不编译可选的 Git 状态分页加速模块")
+    a = ap.parse_args()
+    shared = [*a.runtime_cache, *(Path(x) for x in os.environ.get("PROJECT_HUB_RUNTIME_CACHE", "").split(os.pathsep) if x)]
+    archives = {k: runtimes.fetch(v, CACHE, shared, a.download) for k, v in runtimes.RELEASES.items()}
+    BUILD.mkdir(parents=True, exist_ok=True)
+    DIST.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
+        artifact = assemble(Path(tmp), archives, not a.no_native)
+        digest = runtimes.sha256(artifact)
+        out = DIST / artifact.name
+        artifact.replace(out)
+        (DIST / f"{out.name}.sha256").write_bytes(f"{digest}  {out.name}\n".encode())
+    print(f"完成：{out}  ({out.stat().st_size / 1048576:.1f} MiB)\nSHA-256 {digest}")
 
 
 def _fail(message: str) -> None:

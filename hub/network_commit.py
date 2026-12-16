@@ -456,7 +456,7 @@ def submit(request):
         with push_lock.acquire(slot, wait=True, timeout=limit) as fd, push_lock.child_options(fd) as options:
             payload["slotHandle"] = options["startupinfo"].lpAttributeList["handle_list"][0] if core.WIN else fd
             packet = json.dumps(payload, ensure_ascii=True, allow_nan=False).encode("ascii") + b"\n"
-            proc = subprocess.Popen([sys.executable, "-m", "hub.network_commit"], cwd=core.ROOT,
+            proc = subprocess.Popen(core.worker_command("hub.network_commit"), cwd=core.ROOT,
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                     creationflags=core.NO_WINDOW, start_new_session=not core.WIN, **options)
     except (TypeError, ValueError) as exc:

@@ -44,7 +44,15 @@ def _read_overview_status(row: dict) -> None:
     row["git"] = True
     row.update(branch="", ahead=0, behind=0, changes=0, upstream=None, trackingSource="local")
     has_commit = True
-    for line in r.stdout.decode("utf-8", "replace").splitlines():
+    # Porcelain v2 quotes newlines inside paths. Only decode its header, then
+    # count records in C without creating thousands of throwaway path strings.
+    pos = 0
+    while r.stdout.startswith(b"# ", pos):
+        end = r.stdout.find(b"\n", pos)
+        if end < 0:
+            end = len(r.stdout)
+        line = r.stdout[pos:end].decode("utf-8", "replace").rstrip("\r")
+        pos = end + 1
         if line == "# branch.oid (initial)":
             has_commit = False
         elif line.startswith("# branch.oid "):
@@ -56,8 +64,8 @@ def _read_overview_status(row: dict) -> None:
         elif line.startswith("# branch.ab "):
             a, b = line[12:].split()
             row["ahead"], row["behind"] = int(a), -int(b)
-        elif line and not line.startswith("#"):
-            row["changes"] += 1
+    if pos < len(r.stdout):
+        row["changes"] = r.stdout.count(b"\n", pos) + int(not r.stdout.endswith(b"\n"))
     if has_commit:
         last = run("log", "-1", "--no-show-signature", "--format=%ct\x1f%s")
         ts, _, subject = last.stdout.decode("utf-8", "replace").strip().partition("\x1f")

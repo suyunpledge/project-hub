@@ -13,6 +13,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -37,6 +38,13 @@ INSTALLED = (ROOT / ".installed").exists()
 _DEFAULT_DATA = (Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "ProjectHub" / "data") if INSTALLED else ROOT / "data"
 DATA_DIR = Path(os.environ.get("PROJECT_HUB_DATA", _DEFAULT_DATA))
 REGISTRY_FILE = DATA_DIR / "hub.json"
+
+
+def worker_command(module: str) -> list[str]:
+    """Preserve source-checkout workers. Installed workers import only from ROOT and the runtime."""
+    flags = ["-E", "-s", "-S", "-B"] if INSTALLED else []
+    return [sys.executable, *flags, "-m", module]
+
 
 SKIP_DIRS = {
     ".git", "node_modules", "__pycache__", ".venv", "venv", "env", "dist", "build",
@@ -628,8 +636,14 @@ def detect(path: str) -> dict:
             if s in scripts:
                 check = f"npm run {s}"
                 break
-        if not check and (p / "tsconfig.json").exists():
-            check = "npx tsc --noEmit"
+    if not check and (p / "tsconfig.json").is_file():
+        if "node" not in kinds:
+            kinds.append("node")
+        local = r".\node_modules\.bin\tsc.cmd" if WIN else "./node_modules/.bin/tsc"
+        if (p / local).is_file():
+            check = f"{local} --noEmit"
+        else:
+            check = "tsc --noEmit" if shutil.which("tsc") else "npx tsc --noEmit"
     if any((p / f).exists() for f in ("pyproject.toml", "setup.py", "requirements.txt")) \
             or any(p.glob("*.py")):
         kinds.append("python")
@@ -641,7 +655,7 @@ def detect(path: str) -> dict:
     if (p / "build.gradle").exists() or (p / "build.gradle.kts").exists():
         kinds.append("gradle")
         wrapper = "gradlew.bat" if WIN else "gradlew"
-        gradle = (wrapper if WIN else "./gradlew") if (p / wrapper).is_file() else "gradle"
+        gradle = (r".\gradlew.bat" if WIN else "./gradlew") if (p / wrapper).is_file() else "gradle"
         check = check or f"{gradle} check"
     elif (p / "Main.java").is_file() and not (p / "pom.xml").exists():
         kinds.append("java")
@@ -1670,8 +1684,18 @@ def parse_status(raw: str) -> list[dict]:
 
 
 def _status_page(raw: bytes, *, offset=0, limit=None, start=0) -> tuple[list[dict], int]:
+    if limit is not None and len(raw) - start >= 16384 and 0 <= limit <= 4096:
+        from .status_native import window
+        page = window(raw, start, offset, limit)
+        if page is not None:
+            first, end, total = page
+            return _parse_status(raw, start=first, end_at=end)[0], total
+    return _parse_status(raw, start=start, end_at=len(raw), offset=offset, limit=limit)
+
+
+def _parse_status(raw, *, start, end_at, offset=0, limit=None):
     items, total = [], 0
-    while start < len(raw):
+    while start < end_at:
         end = raw.find(b"\0", start)
         if end < 0:
             end = len(raw)

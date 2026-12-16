@@ -340,7 +340,7 @@ def _grep_project(p, pattern, regex, ignore_case, globs, max_hits, whole_word):
     # Isolate it so that timeouts also work for this case and Hub keeps serving requests.
     args = [p, pattern, True, ignore_case, globs, max_hits, whole_word]
     try:
-        proc = subprocess.run([sys.executable, "-m", "hub.search"], cwd=core.ROOT,
+        proc = subprocess.run(core.worker_command("hub.search"), cwd=core.ROOT,
                               input=json.dumps(args).encode(), capture_output=True,
                               creationflags=core.NO_WINDOW, timeout=SEARCH_TIMEOUT)
         if proc.returncode == 0:

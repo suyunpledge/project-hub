@@ -65,6 +65,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--port", type=int, default=8790)
     s.add_argument("--open", dest="fragment", default="", help="打开时直接定位的锚点（如 #project:push:previewId）")
     sp.add_parser("install-shortcuts", help="创建桌面和开始菜单快捷方式")
+    sp.add_parser("environment", help="查看实际使用的本机或内置工具、版本和原生加速状态")
     s = sp.add_parser("serve", help="只启动服务")
     s.add_argument("--port", type=int, default=8790)
     s.add_argument("--open", action="store_true")
@@ -248,6 +249,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     a, extra = parser.parse_known_args(argv)
+    # Old installed MCP profiles call runtime/python.exe directly. Let them
+    # use the same runtime selection and install lock as newly linked clients.
+    hosted = os.environ.pop("PROJECT_HUB_HOSTED", "") == "1"
+    if a.cmd == "mcp" and core.INSTALLED and not hosted and (core.ROOT / "HubCli.exe").is_file():
+        import subprocess
+        return subprocess.call([core.ROOT / "HubCli.exe", *(sys.argv[1:] if argv is None else argv)])
     if extra:
         # Older argparse versions stop consuming a trailing '*' positional when
         # commit options separate the project from the selected files.
@@ -263,6 +270,10 @@ def main(argv: list[str] | None = None) -> int:
         if a.cmd == "desktop":
             from hub.desktop import main as desktop
             desktop(a.port, a.fragment)
+        elif a.cmd == "environment":
+            from hub import environment
+            result = environment.report()
+            out(result, j, environment.describe(result))
         elif a.cmd == "install-shortcuts":
             from hub.desktop import install_shortcuts
             made = install_shortcuts()

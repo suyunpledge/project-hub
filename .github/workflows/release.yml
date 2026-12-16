@@ -29,7 +29,7 @@ jobs:
         shell: pwsh
         run: |
           $v = (Select-String -Path hub/__init__.py -Pattern '__version__ = "(.+)"').Matches[0].Groups[1].Value
-          if ("v$v" -ne "${{ github.ref_name }}") { throw "Tag ${{ github.ref_name }} does not match hub.__version__ $v" }
+          if ("v$v" -cne $env:GITHUB_REF_NAME) { throw "Tag $env:GITHUB_REF_NAME does not match hub.__version__ $v" }
 
       - name: Tests
         shell: pwsh
@@ -43,6 +43,13 @@ jobs:
       - name: Build installer
         run: python installer/build.py --download
 
+      - name: Test the offline installer and bundled Git
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dist/ProjectHub-Setup-*.exe -File
+          if (@($setup).Count -ne 1) { throw 'Expected one versioned installer' }
+          python installer/verify.py $setup.FullName
+
       - uses: actions/upload-artifact@v4
         with:
           name: ProjectHub-Setup
@@ -54,6 +61,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $files = Get-ChildItem dist -File | ForEach-Object { $_.FullName }
-          gh release create "${{ github.ref_name }}" $files --title "Project Hub ${{ github.ref_name }}" --generate-notes `
-            --notes "下载 **ProjectHub-Setup-*.exe**，双击即可安装（自带 Python 运行时，需要已安装 Git）。"
+          $tag = $env:GITHUB_REF_NAME
+          $setup = "ProjectHub-Setup-$($tag.Substring(1)).exe"
+          $files = @($setup, "$setup.sha256")
+          # A manually published release can trigger this same tag build. Keep its tested binaries.
+          $rows = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --paginate --jq '.[] | {tag_name, draft, assets: [.assets[] | {name, size, state}]}'
+          if ($LASTEXITCODE -ne 0) { throw "Could not check existing releases for $tag" }
+          $release = $rows | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.tag_name -ceq $tag }
+          if ($release) {
+            if ($release.draft) { throw "Release $tag is still a draft. Check its assets before publishing." }
+            foreach ($file in $files) {
+              if (!($release.assets | Where-Object { $_.name -ceq $file -and $_.size -gt 0 -and $_.state -eq 'uploaded' })) {
+                throw "Release $tag is missing a complete $file"
+              }
+            }
+            Write-Host "Release $tag already has both assets. Keeping the published files."
+            exit 0
+          }
+          $paths = $files | ForEach-Object { (Get-Item -LiteralPath "dist/$_" -ErrorAction Stop).FullName }
+          gh release create $tag $paths --verify-tag --title "Project Hub $tag" --generate-notes `
+            --notes "下载 **ProjectHub-Setup-*.exe**。Windows x64 离线安装包优先复用兼容的本机环境，自带 Python、Git、Node.js、npm 和 TypeScript。"

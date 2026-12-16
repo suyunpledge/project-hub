@@ -125,6 +125,10 @@ def install_shortcuts() -> list[str]:
     pyw = Path(sys.executable).with_name("pythonw.exe")
     exe = str(pyw if pyw.exists() else sys.executable)
     script = str(core.ROOT / "hub.py")
+    args = f'"{script}" desktop'
+    if core.INSTALLED and (core.ROOT.parent / "ProjectHub.exe").is_file():
+        exe = str(core.ROOT.parent / "ProjectHub.exe")
+        args = ""
     made = []
     ps_lines = []
     for folder in ("Desktop", "Programs"):
@@ -132,12 +136,14 @@ def install_shortcuts() -> list[str]:
             f"$d=[Environment]::GetFolderPath('{folder}');"
             f"$p=Join-Path $d 'Project Hub.lnk';"
             "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($p);"
-            f"$s.TargetPath='{exe}';$s.Arguments='\"{script}\" desktop';"
-            f"$s.WorkingDirectory='{core.ROOT}';$s.IconLocation='{ICON},0';"
+            "$s.TargetPath=$env:HUB_LINK_TARGET;$s.Arguments=[string]$env:HUB_LINK_ARGS;"
+            "$s.WorkingDirectory=$env:HUB_LINK_ROOT;$s.IconLocation=$env:HUB_LINK_ICON;"
             "$s.Description='本机项目仓库';$s.Save();Write-Output $p"
         )
     for line in ps_lines:
-        r = subprocess.run(["powershell", "-NoProfile", "-Command", line], capture_output=True)
+        env = {**os.environ, "HUB_LINK_TARGET": exe, "HUB_LINK_ARGS": args,
+               "HUB_LINK_ROOT": str(core.ROOT), "HUB_LINK_ICON": str(ICON) + ",0"}
+        r = subprocess.run(["powershell", "-NoProfile", "-Command", line], env=env, capture_output=True)
         if r.returncode:
             raise core.HubError(r.stderr.decode("utf-8", "replace") or r.stdout.decode("gbk", "replace"))
         made.append(r.stdout.decode("utf-8", "replace").strip() or r.stdout.decode("gbk", "replace").strip())

@@ -30,7 +30,10 @@ class InstallerTests(unittest.TestCase):
         cls.setup = root / "Setup.exe"
         archive = root / "payload.zip"
         with zipfile.ZipFile(archive, "w") as payload:
-            for name in ["app/hub.py", "runtime/python.exe", "runtime/pythonw.exe", "ProjectHub.exe", "hub.cmd"]:
+            for name in ["app/hub.py", "app/HubCli.exe", "runtime/python.exe", "runtime/pythonw.exe",
+                         "runtime/git/cmd/git.exe", "runtime/git/usr/bin/sh.exe", "runtime/node/node.exe",
+                         "runtime/node/npm.cmd", "runtime/typescript/bin/tsc.cmd", "runtime/typescript/lib/tsc.js",
+                         "runtime/versions.json", "ProjectHub.exe", "hub.cmd", "Uninstall.exe"]:
                 payload.writestr(name, "new")
         # Exercise the same cancellation and install path the WinForms worker calls.
         runner = root / "CancelSetup.cs"
@@ -52,9 +55,9 @@ static class CancelSetup {
         args = [build.csc(), "/nologo", "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll",
                 "/r:System.IO.Compression.dll", "/r:System.IO.Compression.FileSystem.dll",
                 f"/resource:{archive},payload.zip"]
-        source = str(build.HERE / "Setup.cs")
-        subprocess.run(args + [f"/out:{cls.setup}", source], check=True)
-        subprocess.run(args + [f"/out:{cls.cancel}", "/main:CancelSetup", source, str(runner)], check=True)
+        sources = [str(build.HERE / "Setup.cs"), str(build.HERE / "RuntimeHost.cs")]
+        subprocess.run(args + [f"/out:{cls.setup}", *sources], check=True)
+        subprocess.run(args + [f"/out:{cls.cancel}", "/main:CancelSetup", *sources, str(runner)], check=True)
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory(dir=self.temp.name)

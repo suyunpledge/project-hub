@@ -2,19 +2,36 @@
 
 把本机散落的项目登记到一个地方：按分组管理相关项目、浏览源码和分支、提交到指定分支、
 一键用 VS Code / 资源管理器 / 终端打开、运行并实时检查报错；授权后一键发布到 GitHub，
-Agent 也能通过 MCP 直接建仓、提交和推送。只用 Python 标准库，无需安装依赖。
+Agent 也能通过 MCP 直接建仓、提交和推送。后端可用 Python 标准库独立运行，Windows 安装版另带 C 语言编写的 Git 状态分页模块。
 
 ## 安装
 
 1. 打开 [Releases](https://github.com/suyunpledge/project-hub/releases/latest)，下载 **ProjectHub-Setup-x.y.z.exe**。
-2. 双击运行，点「安装」。安装到当前用户，**不需要管理员权限**，自带 Python 运行时。
+2. 在 64 位 Windows 10 或 11 上双击运行，点「立即安装」。安装到当前用户，**不需要管理员权限**。
 3. 从桌面或开始菜单打开 **Project Hub**。
 
-- 需要已安装 [Git](https://git-scm.com/download/win)（分支、提交、推送都依赖它）。
+- 从 1.5.0 起，安装包内含 Python、MinGit、Node.js、npm、npx 和 TypeScript。预留约 300 MiB 的程序空间，升级时还需要临时解压空间。
 - 已登记的项目保存在 `%LOCALAPPDATA%\ProjectHub`，重装或升级不会丢失；在「应用和功能」里可卸载。
 - 安装时勾选「添加 hub 命令」后，新开的终端里可直接运行 `hub find …`、`hub commit …`。
 - Windows SmartScreen 可能提示「未知发布者」（安装包没有商业代码签名）：点「更多信息 → 仍要运行」。
   每个 Release 附带 `.sha256` 文件，可用 `certutil -hashfile ProjectHub-Setup-x.y.z.exe SHA256` 核对。
+
+### 查看运行环境
+
+在安装目录执行 `.\hub.cmd environment` 或 `.\hub.cmd environment --json`，可查看当前工具的来源、路径、版本和 Git 状态分页加速是否启用。勾选了添加 PATH 时，可在新终端直接使用 `hub environment`。
+
+| 工具 | 优先使用 | 离线后备 |
+| --- | --- | --- |
+| Python | 本机 64 位 CPython 3.12–3.14，需具备标准库和窗口启动器 | 3.14.10 嵌入版 |
+| Git | 带有 sh 的 Git for Windows 2.50 及以上 | MinGit 2.56.1.windows.2 |
+| Node.js | 本机 20 及以上 | Node.js 24.22.3，含 npm 和 npx |
+| TypeScript 检查 | 项目的 typecheck、lint 或 check 脚本，其次为项目内的 tsc、本机 npm 安装的 tsc | 5.9.3 |
+
+安装页显示检测到的本机工具。桌面端和命令行每次启动都会检查候选文件，优先复用兼容的本机工具。更换工具后重启 Hub 和使用它的 Agent 连接即可。内置工具只供 Hub 及其子进程使用。安装不会替换系统 Python、Git 或 Node.js。
+
+需要排查环境冲突时，可在当前 PowerShell 中设置 `$env:PROJECT_HUB_RUNTIME = "bundled"` 强制使用内置工具。设为 `"path"` 可只检查 PATH，跳过注册表，未找到的工具仍由内置版本补齐。设置 `$env:PROJECT_HUB_NATIVE = "0"` 可关闭原生分页加速。关闭该终端后这些设置失效。
+
+项目的第三方依赖、JDK、C/C++ 编译器和其他 SDK 由项目或本机提供。MinGit 可以执行 Hub 的推送钩子。使用 Bash、Perl 或其他额外命令的自定义钩子可能需要完整的 [Git for Windows](https://gitforwindows.org/mingit.html) 和相应工具。访问远端仍需网络及仓库权限。
 
 ### 从源码运行
 
@@ -24,7 +41,14 @@ python hub.py serve --open     # 只用浏览器：http://127.0.0.1:8790
 python hub.py install-shortcuts
 ```
 
-自己打包安装程序：`python installer/build.py --download`，产物在 `dist/`。
+源码运行需要 Python 和 Git。打包使用 Windows x64、Python 3.12 及以上、.NET Framework 的 C# 编译器和 MinGW-w64 x64 的 `gcc`。可用 `CC` 指定编译器路径。没有 C 编译器时，构建命令可加 `--no-native`，状态分页会自动使用 Python。
+
+```powershell
+python installer/build.py --runtime-cache D:\shared\downloads --download
+python installer/verify.py dist\ProjectHub-Setup-1.5.0.exe
+```
+
+`--runtime-cache` 可重复指定，也可用 `PROJECT_HUB_RUNTIME_CACHE` 指定以分号分隔的缓存目录。复用时只读取 [运行时清单](installer/runtimes.lock.json) 指定的归档并检查 SHA-256，不会执行其他项目的构建脚本。省略 `--download` 可离线构建，启用时仅下载缺失或校验不通过的归档到 `installer/cache`。自检在临时目录中安装和卸载，推送测试只用两个本地仓库。
 推送 `v*` 标签时，GitHub Actions 会运行测试、打包并发布到 Releases（见 `.github/workflows/release.yml`）。
 
 ## 功能

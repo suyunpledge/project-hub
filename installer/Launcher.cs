@@ -1,4 +1,4 @@
-// ProjectHub.exe — starts the desktop app with the bundled Python runtime (no console window).
+// ProjectHub.exe and app\HubCli.exe share runtime selection and argument quoting.
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -18,16 +18,44 @@ static class Launcher
     [STAThread]
     static int Main(string[] args)
     {
-        try { SetProcessDPIAware(); } catch { }
         string root = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
-        string pyw = Path.Combine(root, "runtime", "pythonw.exe");
-        string script = Path.Combine(root, "app", "hub.py");
-        if (!File.Exists(pyw) || !File.Exists(script))
+#if HUB_CLI
+        root = Path.GetDirectoryName(root);
+#else
+        try { SetProcessDPIAware(); } catch { }
+#endif
+        try
         {
-            MessageBox.Show("Project Hub 的程序文件不完整，请重新运行安装程序。", "Project Hub", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            // A system Python process would otherwise hold no file in the
+            // runtime directory, letting an upgrade replace its active app.
+            using (File.Open(Path.Combine(root, "app", ".installed"), FileMode.Open, FileAccess.Read, FileShare.Read))
+                return Launch(root, args);
+        }
+        catch (Exception ex)
+        {
+            string error = "无法启动 Project Hub，请检查安装目录或重新安装。\n" + ex.Message;
+#if HUB_CLI
+            Console.Error.WriteLine(error);
+#else
+            MessageBox.Show(error, "Project Hub", MessageBoxButtons.OK, MessageBoxIcon.Error);
+#endif
             return 1;
         }
-        StringBuilder a = new StringBuilder(Quote(script));
+    }
+
+    static int Launch(string root, string[] args)
+    {
+        string script = Path.Combine(root, "app", "hub.py");
+        if (!File.Exists(script)) throw new FileNotFoundException(script);
+        StringBuilder a = new StringBuilder("-I -S -B -X utf8 ").Append(Quote(script));
+        ProcessStartInfo psi = new ProcessStartInfo { UseShellExecute = false };
+        string python = RuntimeHost.Configure(psi, root);
+#if HUB_CLI
+        psi.FileName = Path.Combine(python, "python.exe");
+        foreach (string x in args) a.Append(' ').Append(Quote(x));
+#else
+        psi.FileName = Path.Combine(python, "pythonw.exe");
+        psi.WorkingDirectory = root;
         if (args.Length == 0)
         {
             a.Append(" desktop");
@@ -40,9 +68,13 @@ static class Launcher
         {
             foreach (string x in args) a.Append(' ').Append(Quote(x));
         }
-        ProcessStartInfo psi = new ProcessStartInfo(pyw, a.ToString()) { WorkingDirectory = root, UseShellExecute = false };
-        Process.Start(psi);
-        return 0;
+#endif
+        psi.Arguments = a.ToString();
+        using (Process proc = Process.Start(psi))
+        {
+            proc.WaitForExit();
+            return proc.ExitCode;
+        }
     }
 
     static string Quote(string arg)

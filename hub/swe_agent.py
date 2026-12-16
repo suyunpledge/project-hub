@@ -41,7 +41,9 @@ def _catalog_request(python, data, operation, args):
         raise ValueError("Unknown catalog operation or incorrect argument count.")
 
     request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": params}}
-    result = subprocess.run([python, "-I", str(ROOT / "hub.py"), "--data", str(data), "mcp", "--catalog-only"],
+    host = ROOT / "HubCli.exe"
+    command = [str(host)] if (ROOT / ".installed").is_file() and host.is_file() else [python, "-I", str(ROOT / "hub.py")]
+    result = subprocess.run([*command, "--data", str(data), "mcp", "--catalog-only"],
                             input=json.dumps(request) + "\n", capture_output=True, encoding="utf-8", timeout=45,
                             check=False)
     if result.returncode:

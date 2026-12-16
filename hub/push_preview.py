@@ -57,7 +57,7 @@ def observe(original_hooks: Path, snapshot: dict, expected_tips: list | None):
         settings = directory / "expected.json"
         settings.write_text(json.dumps({**snapshot, "tips": expected_tips}), "utf-8")
         updates = _shell_path(directory / "updates")
-        observer = (f"MSYS2_ARG_CONV_EXCL='*' {_shell_path(Path(sys.executable))} {_shell_path(Path(__file__))} "
+        observer = (f"MSYS2_ARG_CONV_EXCL='*' {_shell_path(Path(sys.executable))} -I -S -B {_shell_path(Path(__file__))} "
                     f"{_shell_path(settings)} \"$2\"")
         check = f"{observer} < {updates} || exit 1\n"
         originals = original_hooks.iterdir() if original_hooks.is_dir() else ()

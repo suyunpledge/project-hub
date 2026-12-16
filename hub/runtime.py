@@ -126,8 +126,13 @@ def _rel(file: str, root: str) -> str | None:
 
 
 def _child_env() -> dict:
-    return {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8", "FORCE_COLOR": "0",
-            "NO_COLOR": "1"}
+    env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8", "FORCE_COLOR": "0",
+           "NO_COLOR": "1"}
+    # The launcher restricts Hub's own tool discovery. Project shell commands
+    # such as existing "gradlew.bat check" need the user's original cmd policy.
+    if WIN and env.get("NODEFAULTCURRENTDIRECTORYINEXEPATH") == "ProjectHub":
+        del env["NODEFAULTCURRENTDIRECTORYINEXEPATH"]
+    return env
 
 
 class Run:

@@ -26,7 +26,7 @@ using Microsoft.Win32;
 
 static class Setup
 {
-    public const string Version = "1.4.1";
+    public const string Version = "1.5.0";
     public const string AppName = "Project Hub";
     const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\ProjectHub";
 
@@ -50,6 +50,9 @@ static class Setup
     {
         try { SetProcessDpiAwareness(2); } catch { try { SetProcessDPIAware(); } catch { } }
         bool silent = false, uninstall = false, shortcuts = true, path = true, register = true;
+#if UNINSTALL
+        uninstall = true;
+#endif
         string dir = null;
         foreach (string a in args)
         {
@@ -194,10 +197,12 @@ static class Setup
                         progress(8 + 72 * n / zip.Entries.Count, "解压程序文件… " + n + "/" + zip.Entries.Count);
                 }
             }
-            foreach (string item in new[] { @"app\hub.py", @"runtime\python.exe", @"runtime\pythonw.exe", "ProjectHub.exe", "hub.cmd" })
+            foreach (string item in new[] { @"app\hub.py", @"app\HubCli.exe", @"runtime\python.exe", @"runtime\pythonw.exe",
+                @"runtime\git\cmd\git.exe", @"runtime\git\usr\bin\sh.exe", @"runtime\node\node.exe", @"runtime\node\npm.cmd",
+                @"runtime\typescript\bin\tsc.cmd", @"runtime\typescript\lib\tsc.js", @"runtime\versions.json",
+                "ProjectHub.exe", "hub.cmd", "Uninstall.exe" })
                 if (!File.Exists(Path.Combine(stage, item))) throw new InvalidDataException("安装包缺少 " + item);
             File.WriteAllText(Path.Combine(stage, "app", ".installed"), Version);
-            File.Copy(Assembly.GetExecutingAssembly().Location, Path.Combine(stage, "Uninstall.exe"));
             cancellation.ThrowIfCancellationRequested();
             progress(84, "正在替换程序文件…");
             List<string> saved = new List<string>(), installed = new List<string>();
@@ -238,6 +243,15 @@ static class Setup
 
     static void EnsureNotRunning(string dir)
     {
+        string marker = Path.Combine(dir, "app", ".installed");
+        if (File.Exists(marker))
+        {
+            try { using (File.Open(marker, FileMode.Open, FileAccess.Read, FileShare.None)) { } }
+            catch (IOException)
+            {
+                throw new InvalidOperationException("Project Hub 正在运行。请先关闭桌面窗口和正在使用的 Hub 命令或 Agent 连接。");
+            }
+        }
         string runtime = Path.Combine(dir, "runtime");
         if (!Directory.Exists(runtime)) return;
         for (int attempt = 0; ; attempt++)
@@ -437,7 +451,6 @@ class SetupForm : Form
     internal static readonly Color Accent = Color.FromArgb(99, 134, 255);
     internal static readonly Color Accent2 = Color.FromArgb(168, 108, 252);
     internal static readonly Color OkColor = Color.FromArgb(52, 211, 153);
-    internal static readonly Color WarnColor = Color.FromArgb(251, 191, 36);
 
     [DllImport("dwmapi.dll")]
     static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
@@ -446,7 +459,7 @@ class SetupForm : Form
     readonly Panel welcome = new Panel(), working = new Panel(), done = new Panel();
     readonly TextBox dirBox = new TextBox();
     readonly ModernCheck desktop = new ModernCheck(), startMenu = new ModernCheck(), addPath = new ModernCheck(), launch = new ModernCheck();
-    readonly Label status = new Label(), pctLabel = new Label(), gitNote = new Label();
+    readonly Label status = new Label(), pctLabel = new Label(), runtimeNote = new Label();
     readonly ProgressBarLite bar = new ProgressBarLite();
     readonly Panel stepHeader = new Panel();
     readonly Image logo;
@@ -610,13 +623,13 @@ class SetupForm : Form
         using (Brush m = new SolidBrush(Color.FromArgb(196, 206, 234)))
         {
             g.DrawString("本机项目与 Agent 协作中枢", Font, m, S(30), S(152));
-            g.DrawString("版本 v" + Setup.Version + " · 内置 Python 3.12", new Font("Microsoft YaHei UI", 8.5f), m, S(30), c.Height - S(38));
+            g.DrawString("版本 v" + Setup.Version + " · Windows x64 离线版", new Font("Microsoft YaHei UI", 8.5f), m, S(30), c.Height - S(38));
         }
         string[] points = {
             "分组管理与跨项目秒搜代码",
             "不切换工作区提交任意分支",
             "Agent 推送预演与可视化审核",
-            "内存级无损同步远端分支",
+            "核实远端状态与分支差异",
             "运行诊断与一键发布 GitHub"
         };
         using (Brush dot = new SolidBrush(Accent))
@@ -704,25 +717,36 @@ class SetupForm : Form
         Check(welcome, addPath, "将 hub 命令加入用户 PATH（供 Agent 与终端直接调用）", 228);
 
         Panel infoCard = new Panel { Location = new Point(S(36), S(264)), Size = new Size(S(444), S(82)), BackColor = Card };
-        bool git = HasGit();
         infoCard.Paint += delegate (object s, PaintEventArgs e)
         {
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            using (Pen p = new Pen(git ? Color.FromArgb(80, OkColor) : Color.FromArgb(110, WarnColor), 1f))
+            using (Pen p = new Pen(Color.FromArgb(80, OkColor), 1f))
                 e.Graphics.DrawRectangle(p, 0, 0, infoCard.Width - 1, infoCard.Height - 1);
-            using (SolidBrush stripe = new SolidBrush(git ? OkColor : WarnColor))
+            using (SolidBrush stripe = new SolidBrush(OkColor))
                 e.Graphics.FillRectangle(stripe, 0, 0, S(3), infoCard.Height);
         };
-        gitNote.Location = new Point(S(14), S(10));
-        gitNote.Size = new Size(S(420), S(32));
-        gitNote.BackColor = Card;
-        gitNote.ForeColor = git ? OkColor : WarnColor;
-        gitNote.Text = git ? "✓ 环境就绪：已检测到本机 Git，分支提交与 Agent 推送审核可直接使用。" : "⚠ 未检测到 Git：请稍后从 git-scm.com 安装 Git（安装后无需重装本程序）。";
-        infoCard.Controls.Add(gitNote);
+        runtimeNote.Location = new Point(S(14), S(6));
+        runtimeNote.Size = new Size(S(420), S(39));
+        runtimeNote.BackColor = Card;
+        runtimeNote.ForeColor = OkColor;
+        runtimeNote.Text = "内置 Python、Git、Node.js 和 TypeScript，可离线安装。";
+        infoCard.Controls.Add(runtimeNote);
+        Shown += delegate {
+            ThreadPool.QueueUserWorkItem(delegate {
+                var detected = new List<string>();
+                foreach (string tool in new[] { "python", "git", "node", "tsc" })
+                    if (RuntimeHost.Find(tool, null) != null)
+                        detected.Add(tool == "git" ? "Git" : tool == "python" ? "Python" : tool == "node" ? "Node.js" : "TypeScript");
+                string result = detected.Count == 0 ? "已包含 Python、Git、Node.js 和 TypeScript，可离线使用。"
+                    : "本机已检测到 " + string.Join("、", detected) + "\n启动时优先复用兼容环境，缺少的工具由安装包提供。";
+                try { BeginInvoke((Action)delegate { runtimeNote.Text = result; }); }
+                catch (InvalidOperationException) { }
+            });
+        };
 
         Label dataHint = new Label
         {
-            Text = "项目登记与留言板保存在 %LOCALAPPDATA%\\ProjectHub，升级或重装均完整保留。",
+            Text = "升级保留登记与留言 · %LOCALAPPDATA%\\ProjectHub",
             ForeColor = Muted,
             BackColor = Card,
             Location = new Point(S(14), S(46)),
@@ -747,7 +771,7 @@ class SetupForm : Form
     void BuildWorking()
     {
         Heading(working, "正在部署 Project Hub…", 28);
-        Note(working, "正在解压独立 Python 运行时、桌面启动器与 MCP 服务组件，请稍候。", 66, 32);
+        Note(working, "正在安装桌面端、Agent 服务及离线运行环境，请稍候。", 66, 32);
 
         bar.Location = new Point(S(36), S(124));
         bar.Size = new Size(S(444), S(12));
@@ -783,7 +807,7 @@ class SetupForm : Form
     void BuildDone()
     {
         Heading(done, "安装完成，准备就绪", 24);
-        Note(done, "Project Hub 桌面端与命令行已部署完毕。\n\n• 桌面与开始菜单可直接启动无控制台的桌面窗口\n• Agent 可在新终端中运行 hub 命令，或在「GitHub」设置里一键复制 Claude Code / Codex 的 MCP 配置", 66, 118);
+        Note(done, "启动时会优先使用本机兼容环境，缺少的工具自动使用内置版本。\n\n• 在安装目录运行 .\\hub.cmd environment 可查看实际工具和版本\n• 在「GitHub」设置里复制 Claude Code 或 Codex 的 MCP 配置", 66, 118);
         Check(done, launch, "立即启动 Project Hub 桌面端", 204);
 
         ModernButton finish = MakeButton("完成并启动", true);
@@ -805,16 +829,6 @@ class SetupForm : Form
         working.Visible = p == working;
         done.Visible = p == done;
         stepHeader.Invalidate();
-    }
-
-    static bool HasGit()
-    {
-        try
-        {
-            ProcessStartInfo psi = new ProcessStartInfo("git", "--version") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
-            using (Process p = Process.Start(psi)) { p.WaitForExit(5000); return p.ExitCode == 0; }
-        }
-        catch { return false; }
     }
 
     void StartInstall()
