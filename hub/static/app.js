@@ -1745,8 +1745,24 @@ $("#commit-form").onsubmit = guard(async (e) => {
   const gi = S.proj.gitInfo;
   const branch = $("#cm-branch").value.trim() || (gi.branch === "(detached)" ? "" : gi.branch);
   const target = gi.branches.find((item) => item.ref === "refs/heads/" + branch);
-  await sendCommit(pid, { branch, message: $("#cm-msg").value, files, goal, requestId: crypto.randomUUID(),
-    expectedHead: target?.fullSha || gi.headSha || undefined, ifChanged: true });
+  const body = { branch, message: $("#cm-msg").value, files, goal, requestId: crypto.randomUUID(),
+    expectedHead: target?.fullSha || gi.headSha || undefined, ifChanged: true };
+  try {
+    await sendCommit(pid, body);
+  } catch (err) {
+    if (err.receipt?.code !== "git_identity_required" || err.receipt.committed !== false ||
+        pid !== S.pid || S.tab !== "changes" || pendingCommit(pid) || $("#dlg").open) throw err;
+    const fields = await dialog("填写本次提交的身份",
+      `<p>Git 还没有完整的提交身份。将提交到 <strong>${esc(branch || "当前分支")}</strong>。</p>
+       <label class="field">姓名<input name="authorName" required autofocus pattern="[^&lt;&gt;]*[^&lt;&gt;\\s][^&lt;&gt;]*" autocomplete="name"></label>
+       <label class="field">邮箱<input name="authorEmail" required type="email" autocomplete="email"></label>
+       <p class="hint">推送后，仓库读者可见姓名和邮箱。本次填写不会修改 Git 配置。</p>`,
+      "确认身份并提交");
+    if (!fields || pid !== S.pid || S.tab !== "changes" || pendingCommit(pid)) return;
+    const author = `${$('[name="authorName"]', fields).value.trim()} <${$('[name="authorEmail"]', fields).value.trim()}>`;
+    // The original request was definitively rejected. New arguments need a new ID.
+    await sendCommit(pid, { ...body, author, requestId: crypto.randomUUID() });
+  }
 });
 $("#btn-git-init").onclick = guard(async () => { await api(`projects/${S.pid}/git-init`, {}); await refreshProject(); toast("已初始化 git 仓库"); });
 $("#hist-ref").onchange = () => loadHistory();

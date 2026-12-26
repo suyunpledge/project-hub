@@ -117,7 +117,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("-m", "--message", required=True)
     s.add_argument("-b", "--branch", default="")
     s.add_argument("--base")
-    s.add_argument("--author")
+    s.add_argument("--author", help="本次提交的姓名 <邮箱>，缺少 Git 提交者时同时用作提交者")
     s.add_argument("--allow-empty", action="store_true")
     s.add_argument("--if-changed", action="store_true", help="选定范围没有改动时返回成功的空操作回执")
     s.add_argument("--request-id", help="同一逻辑提交复用同一编号；断线后按原参数重试")
@@ -564,6 +564,8 @@ def main(argv: list[str] | None = None) -> int:
     except core.HubError as e:
         conflict = e.details.get("conflict")
         text = f"错误：{e}" + ("\n" + push_conflict.describe(conflict) if conflict else "")
+        if e.details.get("code") == "git_identity_required":
+            text += "\n" + e.details["hint"]
         if e.details.get("requestId"):
             text += "\n请求编号：" + e.details["requestId"]
         out({"error": str(e), **e.details}, j, text)

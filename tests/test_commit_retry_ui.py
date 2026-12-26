@@ -3,7 +3,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from hub import board, core, server
 
@@ -18,8 +18,85 @@ def _edge_installed():
                for key in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA") if key in os.environ)
 
 
+class CommitResponseTests(unittest.TestCase):
+    def test_dropped_http_reply_does_not_reclassify_a_completed_operation(self):
+        for failure in (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            for headers in (True, False):
+                with self.subTest(failure=failure, headers=headers):
+                    handler = object.__new__(server.Handler)
+                    handler.headers = {"Host": "127.0.0.1"}
+                    handler.send_response = Mock()
+                    handler.send_header = Mock()
+                    handler.end_headers = Mock(side_effect=failure if headers else None)
+                    handler.wfile = Mock()
+                    handler.wfile.write.side_effect = failure
+                    submit = Mock(return_value={"committed": True})
+                    handler._guard(submit)
+                    submit.assert_called_once()
+                    handler.send_response.assert_called_once_with(200)
+                    self.assertTrue(handler.close_connection)
+
+
 @unittest.skipUnless(sync_playwright and _edge_installed(), "requires Microsoft Edge and Playwright")
 class CommitRetryUiTests(unittest.TestCase):
+    def test_fresh_git_identity_cancel_then_explicit_commit(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        repo = root / "clean"
+        repo.mkdir()
+        self.enterContext(patch.object(core, "DATA_DIR", root / "data"))
+        self.enterContext(patch.object(core, "REGISTRY_FILE", root / "data/hub.json"))
+        self.enterContext(patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}))
+        for key in tuple(os.environ):
+            if key.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_")) or key == "EMAIL":
+                del os.environ[key]
+        core.git(str(repo), "init", "-qb", "main")
+        core.git(str(repo), "config", "user.useConfigOnly", "true")
+        (repo / "first.txt").write_text("first\n", encoding="utf-8")
+        project = core.add_project(str(repo))
+        app, url = server.start(0)
+        self.addCleanup(app.server_close)
+        self.addCleanup(app.shutdown)
+        with sync_playwright() as driver:
+            browser = driver.chromium.launch(channel="msedge", headless=True)
+            page = browser.new_page()
+            page.set_default_timeout(20_000)
+            intents = []
+            page.on("request", lambda req: intents.append(req.post_data_json)
+                    if req.method == "POST" and req.url.endswith("/commit") else None)
+            page.goto(url + "#" + project["id"] + ":changes")
+            expect(page.locator('#chg-list [data-path="first.txt"]')).to_be_checked()
+            page.locator("#cm-msg").fill("first commit")
+            submit = page.locator("#commit-form button[type=submit]")
+            submit.click()
+            modal = page.locator("#dlg")
+            expect(modal).to_be_visible(timeout=20_000)
+            expect(modal).to_contain_text("填写本次提交的身份")
+            expect(modal).to_contain_text("main")
+            modal.get_by_role("button", name="取消").click()
+            expect(page.locator("#retry-commit")).to_be_hidden()
+            expect(page.locator("#cm-msg")).to_have_value("first commit")
+            self.assertFalse((repo / ".git/index").exists())
+            self.assertFalse(core.git(str(repo), "for-each-ref"))
+            submit.click()
+            expect(modal).to_be_visible(timeout=20_000)
+            for width in (390, 768, 1280):
+                page.set_viewport_size({"width": width, "height": 800})
+                self.assertTrue(modal.evaluate("(d) => d.scrollWidth <= d.clientWidth && d.offsetWidth <= innerWidth"))
+            modal.locator('[name="authorName"]').fill("测试用户")
+            modal.locator('[name="authorEmail"]').fill("test@example.invalid")
+            modal.get_by_role("button", name="确认身份并提交").click()
+            expect(page.locator("#cm-msg")).to_have_value("", timeout=30_000)
+            self.assertEqual(len(intents), 3)
+            self.assertEqual(len({i["requestId"] for i in intents}), 3)
+            self.assertEqual(intents[-1]["files"], ["first.txt"])
+            self.assertEqual(core.git(str(repo), "log", "--format=%an <%ae> %ce").strip(),
+                             "测试用户 <test@example.invalid> test@example.invalid")
+            self.assertFalse(core.git(str(repo), "config", "user.name", check=False))
+            self.assertEqual(len(board.read(project)["entries"]), 1)
+            browser.close()
+
     def test_lost_receipt_reloads_and_resends_only_original_intent(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

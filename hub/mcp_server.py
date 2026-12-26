@@ -83,7 +83,7 @@ TOOLS = [
           {"project": PROJECT, "message": S, "branch": S, "files": ARR, "base": S, "goal": S,
            "expectedHead": {**S, "description": "目标分支或新分支基准的完整提交 SHA"},
            "requestId": {**S, "description": "同一任务固定的请求编号，可用 UUID；重试时保持不变"},
-           "ifChanged": {"type": "boolean"}, "author": {**S, "description": "Name <email>"}},
+           "ifChanged": {"type": "boolean"}, "author": {**S, "description": "姓名 <邮箱>。仅用于本次提交，缺少 Git 提交者时也用作提交者。"}},
           ["project", "message"]),
     _tool("hub_board", "打开项目留言板", "返回本机文件路径和最近 20 条留言。", {"project": PROJECT}, ["project"], read_only=True),
     _tool("hub_board_record", "补记提交留言", "提交成功但未能保存留言时使用，同一 SHA 仅记一次。",

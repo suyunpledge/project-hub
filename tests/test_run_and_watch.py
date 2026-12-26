@@ -196,13 +196,42 @@ class RunAndWatchTests(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertIn("已停止", problems[-1]["message"])
 
+    def test_dynamic_web_ports_avoid_browser_restrictions(self):
+        def listener(port):
+            return Mock(server_address=("127.0.0.1", port))
+
+        rejected, main, blocked, preview = map(listener, [5060, 18020, 6000, 18021])
+        with patch.object(server, "HubHTTPServer", side_effect=[rejected, main]), \
+                patch.object(server, "ThreadingHTTPServer", side_effect=[blocked, preview]), \
+                patch.object(server, "PREVIEW_PORT", 0), patch.object(server.threading, "Thread"):
+            httpd, url = server.start(0)
+            self.assertEqual(url, "http://127.0.0.1:18020/")
+            self.assertIs(httpd.preview, preview)
+            self.assertEqual(server.PREVIEW_PORT, 18021)
+            rejected.server_close.assert_called_once()
+            blocked.server_close.assert_called_once()
+        with self.assertRaises(core.HubError) as rejected:
+            server.start(5060)
+        self.assertEqual(rejected.exception.details["code"], "restricted_browser_port")
+
+    def test_restricted_neighbor_gets_a_dynamic_preview_port(self):
+        main = Mock(server_address=("127.0.0.1", 5059))
+        preview = Mock(server_address=("127.0.0.1", 18021))
+        with patch.object(server, "HubHTTPServer", return_value=main), \
+                patch.object(server, "ThreadingHTTPServer", return_value=preview) as bind, \
+                patch.object(server, "PREVIEW_PORT", 0), patch.object(server.threading, "Thread"):
+            httpd, url = server.start(5059)
+            self.assertIs(httpd, main)
+            self.assertEqual(url, "http://127.0.0.1:5059/")
+            bind.assert_called_once_with(("127.0.0.1", 0), server.PreviewHandler)
+
     def test_busy_preview_port_preserves_hub_url_and_closes_both_listeners(self):
         with socket.socket() as occupied:
             for _ in range(64):
                 with socket.socket() as primary:
                     primary.bind(("127.0.0.1", 0))
                     port = primary.getsockname()[1]
-                    if port == 65535:
+                    if port == 65535 or port in server._RESTRICTED_PORTS:
                         continue
                     try:
                         occupied.bind(("127.0.0.1", port + 1))

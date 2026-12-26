@@ -2222,6 +2222,33 @@ def _publish_commit_tree(path, branch, tree, parent, existing, message, env, all
                    branch=branch, actualHead=tip, committed=False, retryable=True)
 
 
+def _commit_identity(path: str, author: str | None, env: dict) -> None:
+    """Check before staging. A one-off author never replaces a working committer."""
+    if author is not None:
+        match = (re.fullmatch(r"([^<>\x00-\x1f]+?)[ \t]*<([^<>\s\0]+)>", author.strip())
+                 if isinstance(author, str) else None)
+        if not match or not match[1].strip():
+            raise HubError("请按“姓名 <邮箱>”填写本次提交的作者。", code="invalid_commit_author", committed=False)
+        env.update(GIT_AUTHOR_NAME=match[1].strip(), GIT_AUTHOR_EMAIL=match[2])
+
+    # Let Git resolve config scopes, includes, useConfigOnly and environment overrides.
+    roles = ("COMMITTER",) if author is not None else ("COMMITTER", "AUTHOR")
+    for role in roles:
+        result = _run_git(path, "var", f"GIT_{role}_IDENT", env=env)
+        if result.returncode == 0:
+            continue
+        detail = result.stderr.decode("utf-8", "replace").strip()
+        if not any(marker in detail for marker in ("identity unknown", "unable to auto-detect email address",
+                                                  "auto-detection is disabled", "empty ident name")):
+            raise HubError(detail or "无法核实 Git 提交身份。", code="git_identity_check_failed", committed=False)
+        if author is not None:
+            env.update(GIT_COMMITTER_NAME=env["GIT_AUTHOR_NAME"], GIT_COMMITTER_EMAIL=env["GIT_AUTHOR_EMAIL"])
+            return
+        raise HubError("Git 缺少提交姓名或邮箱，尚未提交。可为本次提交填写身份，或在仓库配置 user.name 和 user.email。",
+                       code="git_identity_required", committed=False, role=role.lower(),
+                       hint='命令行可加 --author "姓名 <邮箱>"，MCP 可传 author。修改参数后请换用新的请求编号。')
+
+
 def commit_to_branch(path: str, branch: str, message: str, files: list[str] | None = None,
                      base: str | None = None, author: str | None = None,
                      allow_empty: bool = False, expected_head: str | None = None, if_changed: bool = False,
@@ -2247,11 +2274,6 @@ def commit_to_branch(path: str, branch: str, message: str, files: list[str] | No
                               not all(isinstance(f, str) and f for f in files)):
         raise HubError("请选择要提交的文件")
     env: dict = {"GIT_LITERAL_PATHSPECS": "1"} if files else {}
-    if author:
-        m = re.match(r"\s*(.+?)\s*<(.+)>\s*$", author)
-        if not m:
-            raise HubError("author 格式应为 'Name <email>'")
-        env.update(GIT_AUTHOR_NAME=m[1], GIT_AUTHOR_EMAIL=m[2])
     if branch == current:
         from . import commit_guard, push_conflict
         before = _commit_ref(path, "HEAD")
@@ -2266,6 +2288,7 @@ def commit_to_branch(path: str, branch: str, message: str, files: list[str] | No
                            locations=unmerged, branch=branch, committed=False)
         commit_guard.scan_conflict_markers(path, files)
         present, missing = _commit_paths(path, files)
+        _commit_identity(path, author, env)
         _begin_repository_mutation()  # The checked-out branch owns the real index.
         if files is None:
             _stage_worktree(path, "add", "-A", env=env)
@@ -2356,6 +2379,7 @@ def commit_to_branch(path: str, branch: str, message: str, files: list[str] | No
         _check_commit_baseline(path, branch, expected_head, parent, files, env, if_changed and bool(exists))
     from . import commit_guard
     commit_guard.scan_conflict_markers(path, files)
+    _commit_identity(path, author, env)
     tree = _working_tree_snapshot(path, parent, files, env)
     return _publish_commit_tree(path, branch, tree, parent, exists, message, env, allow_empty, files,
                                 expected_head, if_changed, before_publish)

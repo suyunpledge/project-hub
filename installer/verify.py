@@ -30,7 +30,8 @@ def verify(setup, tmp):
            "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", "npm_config_offline": "true",
            "npm_config_cache": str(tmp / "npm-cache"), "npm_config_update_notifier": "false"}
     for name in ("PROJECT_HUB_RUNTIME", "PROJECT_HUB_NATIVE", "PROJECT_HUB_HOSTED", "NODE_OPTIONS", "PYTHONHOME", "PYTHONPATH",
-                 "GIT_WORK_TREE", "GIT_DIR", "GIT_INDEX_FILE"):
+                 "GIT_WORK_TREE", "GIT_DIR", "GIT_INDEX_FILE", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
+                 "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"):
         env.pop(name, None)
     # Ignore machine registrations as well as PATH, but still exercise the
     # normal missing-tool selection rather than forcing packaged executables.
@@ -81,8 +82,7 @@ def verify(setup, tmp):
         return run(app / "runtime/git/cmd/git.exe", "-C", repo, *args).decode("utf-8").strip()
 
     git("init", "-q", "-b", "main")
-    git("config", "user.name", "Hub Test")
-    git("config", "user.email", "test@example.invalid")
+    git("config", "user.useConfigOnly", "true")
     sources = {
         "main.py": "from library import message\nprint(message)\n",
         "library.py": "message = 'python-sibling-ok'\n",
@@ -129,8 +129,19 @@ def verify(setup, tmp):
         if which == "a.git":
             git("remote", "add", "origin", remote)
         git("remote", "set-url", "--add", "--push", "origin", remote)
-    commit = hub("commit", ref, *sources, "-m", "Offline check", "-b", "main")
+    first = ["commit", ref, *sources, "-m", "Offline check", "-b", "main"]
+    missing = hub(*first, "--request-id", "no-identity", expected=2)
+    require(missing.get("code") == "git_identity_required" and missing.get("committed") is False, missing)
+    require(not git("ls-files") and not git("for-each-ref"), "missing identity staged or committed files")
+    supplied = [*first, "--author", "Hub Test <test@example.invalid>", "--request-id", "with-identity"]
+    commit = hub(*supplied)
     require(commit["committed"] and commit["board"]["recorded"], commit)
+    require(hub(*supplied).get("replayed") and git("rev-list", "--count", "main") == "1", "first commit replay")
+    require(git("log", "-1", "--format=%ae %ce") == "test@example.invalid test@example.invalid", "first commit identity")
+    require("user.name=" not in git("config", "--local", "--list"), "unexpected persistent identity")
+    print("Missing Git identity, explicit first commit and replay passed")
+    git("config", "user.name", "Hub Test")
+    git("config", "user.email", "test@example.invalid")
     preview = hub("push", ref, "-b", "main", "--remote", "origin", "--to", "main",
                   "--dry-run", "--expect-sha", commit["sha"])
     require(len(preview["plan"]) == 2, preview)

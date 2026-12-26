@@ -16,6 +16,12 @@ Agent 也能通过 MCP 直接建仓、提交和推送。后端可用 Python 标�
 - Windows SmartScreen 可能提示「未知发布者」（安装包没有商业代码签名）：点「更多信息 → 仍要运行」。
   每个 Release 附带 `.sha256` 文件，可用 `certutil -hashfile ProjectHub-Setup-x.y.z.exe SHA256` 核对。
 
+### 新电脑首次提交
+
+从 1.5.1 起，缺少 Git 身份时，提交页会请你填写姓名和邮箱。信息将写入本次提交的历史，推送后仓库读者可见。取消后可以继续编辑。Hub 不会修改项目或全局 Git 配置。
+
+命令行可在提交时加 `--author "姓名 <邮箱>"`，MCP 使用 `author`。若已配置提交者，仍沿用其身份。若尚未配置，则本次作者也作为提交者。遇到 `git_identity_required` 时尚未提交，补充身份后请使用新的请求编号。离线时可提交和推送到可访问的本地仓库，推送至 GitHub 需要网络和相应权限。
+
 ### 查看运行环境
 
 在安装目录执行 `.\hub.cmd environment` 或 `.\hub.cmd environment --json`，可查看当前工具的来源、路径、版本和 Git 状态分页加速是否启用。勾选了添加 PATH 时，可在新终端直接使用 `hub environment`。
@@ -45,7 +51,7 @@ python hub.py install-shortcuts
 
 ```powershell
 python installer/build.py --runtime-cache D:\shared\downloads --download
-python installer/verify.py dist\ProjectHub-Setup-1.5.0.exe
+python installer/verify.py dist\ProjectHub-Setup-1.5.1.exe
 ```
 
 `--runtime-cache` 可重复指定，也可用 `PROJECT_HUB_RUNTIME_CACHE` 指定以分号分隔的缓存目录。复用时只读取 [运行时清单](installer/runtimes.lock.json) 指定的归档并检查 SHA-256，不会执行其他项目的构建脚本。省略 `--download` 可离线构建，启用时仅下载缺失或校验不通过的归档到 `installer/cache`。自检在临时目录中安装和卸载，推送测试只用两个本地仓库。
