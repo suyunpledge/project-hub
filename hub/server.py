@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from . import board, core, git_requests, github, manage, push_review, search
+from . import agent_profiles, board, core, git_requests, github, manage, push_review, search
 
 STATIC = os.path.join(os.path.dirname(__file__), "static")
 RUNS: dict[str, core.Run] = {}          # project id -> latest run
@@ -64,6 +64,7 @@ def api_get(path: str, q: dict) -> object:
     one = lambda k, d=None: q.get(k, [d])[0]  # noqa: E731
     if parts == ["config"]:
         return {"previewPort": PREVIEW_PORT, "root": str(core.ROOT), "instance": _INSTANCE,
+                "cliCommand": agent_profiles.cli_command(),
                 "cliDirectory": str(core.ROOT.parent if core.INSTALLED else core.ROOT), "installed": core.INSTALLED}
     if parts == ["registry"]:
         reg = core.load_catalog()
@@ -76,12 +77,18 @@ def api_get(path: str, q: dict) -> object:
             if pending:
                 p["pendingPush"] = pending
         return reg
+    if parts == ["activity"]:
+        from . import activity
+        return activity.catalog(int(one("limit", "20")))
     if parts == ["scan"]:
         return core.scan(one("root", os.path.expanduser("~")), int(one("depth", "2")))
     if parts == ["search"]:
-        rows = search.search_projects(one("q", ""), one("group") or None, q.get("tag", []), one("kind") or None)
+        rows = search.search_projects(one("q", ""), one("group") or None, q.get("tag", []), one("kind") or None,
+                                      fuzzy=one("strict") != "1")
         if one("view") == "ids":
             return [row["id"] for row in rows]
+        if one("view") == "matches":
+            return [{k: row[k] for k in ("id", "matchedName", "matchSource", "fuzzy") if k in row} for row in rows]
         if one("view") == "page":
             limit = max(1, int(one("limit", "50")))
             return {"projects": rows[:limit], "total": len(rows)}
@@ -95,7 +102,6 @@ def api_get(path: str, q: dict) -> object:
     if parts == ["github"]:
         return github.status(verify=one("verify", "1") == "1")
     if parts == ["mcp-config"]:
-        from . import agent_profiles
         return agent_profiles.config_snippets(workflow=one("workflow") == "1")
     if len(parts) >= 2 and parts[0] == "projects":
         proj = _project(parts[1])
@@ -131,6 +137,9 @@ def api_get(path: str, q: dict) -> object:
                                     wait_seconds=float(one("wait", "0") or 0))
         if sub == "push-history":
             return core.push_history(proj["id"], int(one("limit", "20")))
+        if sub == "activity":
+            from . import activity
+            return activity.recent(proj, int(one("limit", "20")))
         if sub == "board":
             return board.read(proj)
         if sub == "diff":
@@ -190,8 +199,7 @@ def api_post(path: str, body: dict) -> object:
         proj = _project(parts[1])
         root, action = proj["path"], parts[2]
         if action == "remote-status":
-            from . import remote_state
-            return remote_state.inspect(proj, body.get("branch"), body.get("remote"), body.get("to"))
+            return git_requests.remote_status(proj, body)
         if action == "confirm-push":
             return core.push_project(proj, None, None, None, False, body.get("previewId"), use_preview_target=True)
         if action == "decline-push":

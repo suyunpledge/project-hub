@@ -42,7 +42,8 @@ def _tool(name, title, description, props, required=(), read_only=False, destruc
 TOOLS = [
     _tool("hub_search", "查找项目",
           "按关键词（名称/标签/备注/分组/路径，全部命中）、分组、标签、类型查找已登记项目，按相关度排序；"
-          "近似候选标记 fuzzy=true。strict=true 只返回直接匹配。返回的 ref 可直接传给其他工具。",
+          "无直接结果时核对本地 README 标题和包名，matchedName、matchSource 标明命中依据。"
+          "近似候选标记 fuzzy=true。strict=true 只返回直接匹配。核对路径后按 ref 使用。",
           {"query": S, "group": S, "tags": ARR, "kind": {"type": "string", "description": "python/node/web/git/…"},
            "missing": {**B, "description": "只看目录已失效的登记"}, "strict": B}, read_only=True),
     _tool("hub_grep", "跨项目搜索代码",
@@ -52,14 +53,22 @@ TOOLS = [
            "wholeWord": {**B, "description": "只匹配完整词或标识符"},
            "globs": {**ARR, "description": "文件通配，如 *.py"}, "maxHits": {**I, "description": "每个项目最多返回的行数"}},
           ["pattern"], read_only=True),
+    _tool("hub_activity", "查看提交轨迹",
+          "只读查看本仓库近期本地提交，包含关联工作树、游离 HEAD、标签、留言及各预演回执。"
+          "按 SHA 去重。不会连接远端，不能据此断言远端仍然同步或推断操作者身份。",
+          {"project": PROJECT, "allProjects": {**B, "description": "指定一个项目或单独传 true 汇总本地仓库。"},
+           "limit": {**I, "minimum": 1, "maximum": 100}}, read_only=True),
     _tool("hub_remote_status", "核实推送目标",
-          "只读查询实际推送地址，返回每个目标的最新提交、领先和落后数量。diverged 表示分叉，unknown 需要重新核实。",
-          {"project": PROJECT, "branch": S, "remote": S, "to": S}, ["project"], read_only=True, open_world=True),
+          "只读查询每个实际推送地址。分支返回领先和落后数。核实标签时使用 hub_activity 的 tags[].checkArguments，"
+          "多远端需指定 remote，不能同时指定 branch 或 to。只有 synced 表示一致，unknown 需要重新核实。",
+          {"project": PROJECT, "branch": S, "remote": S, "to": S, "tag": S, "expectedSha": S,
+           "expectedTagObject": S}, ["project"], read_only=True, open_world=True),
     _tool("hub_overview", "项目总览",
           "项目总览的领先和落后数来自本地缓存。需要实时状态时，按项目调用 hub_remote_status。",
           {"group": S, "verifyAhead": {**B, "description": "核实本地领先的项目，实际推送地址的结果见 remoteCheck"}}, read_only=True, open_world=True),
-    _tool("hub_info", "项目详情", "项目配置、类型、标签、远端地址、README 开头和最近提交。",
-          {"project": PROJECT}, ["project"], read_only=True),
+    _tool("hub_info", "项目详情", "项目配置、远端地址、README 和最近提交。传 includeActivity=true 查看所有工作树"
+          "最近 5 笔本机提交与本地标签，结果在 recentActivity 中。不会联网核实。",
+          {"project": PROJECT, "includeActivity": B}, ["project"], read_only=True),
     _tool("hub_catalog", "查看登记库与分组", "查看本机 Project Hub 已登记的项目总数、分组及各组数量。",
           {}, read_only=True),
     _tool("hub_organize", "整理项目", "批量更改已登记项目的分组和标签。在同一事务中处理，返回实际项目引用。"
@@ -171,17 +180,25 @@ def _call(name: str, a: dict, *, cancelled=None):
                            a.get("ignoreCase", True), a.get("globs"), a.get("maxHits", 50),
                            whole_word=a.get("wholeWord", False))
     if name == "hub_remote_status":
-        from . import remote_state
-        return remote_state.inspect(core.find_project(a["project"]), a.get("branch"), a.get("remote"), a.get("to"))
+        return git_requests.remote_status(core.find_project(a["project"]), a)
+    if name == "hub_activity":
+        from . import activity
+        return activity.query(a.get("project"), a.get("limit", 20), all_projects=a.get("allProjects", False))
     if name == "hub_overview":
         if not isinstance(a.get("verifyAhead", False), bool):
             raise core.HubError("verifyAhead 需要布尔值。")
         return manage.overview(a.get("group"), verify_ahead=a.get("verifyAhead", False))
     if name == "hub_info":
         p = core.find_project(a["project"])
+        if type(a.get("includeActivity", False)) is not bool:
+            raise core.HubError("includeActivity 需要布尔值。", code="invalid_activity_scope")
         isgit = core.is_git(p["path"])
         remotes = core.git(p["path"], "remote").split() if isgit else []
-        return {**p, "kinds": core.detect(p["path"])["kinds"], "remoteTargets": core.remote_targets(p["path"], remotes),
+        extra = {}
+        if isgit and a.get("includeActivity"):
+            from . import activity
+            extra["recentActivity"] = activity.summary(p)
+        return {**p, **extra, "kinds": core.detect(p["path"])["kinds"], "remoteTargets": core.remote_targets(p["path"], remotes),
                 "readme": core.readme_head(p["path"]),
                 "recent": [c["subject"] for c in core.git_log(p["path"], n=5)] if isgit else [],
                 "recentBoard": board.recent(p, limit=5), "boardPath": str(board.path_for(p))}

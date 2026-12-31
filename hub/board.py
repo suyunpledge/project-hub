@@ -9,10 +9,10 @@ import sqlite3
 import tempfile
 import uuid
 from collections import deque
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timezone
 
-from . import core, push_lock
+from . import core, push_lock, worktrees
 
 # Small boards are cheaper to replace in one operation. Larger boards retain the
 # same editable JSONL format and keep their byte offsets in a disposable index.
@@ -26,26 +26,21 @@ def path_for(project):
 
 
 def _sibling_projects(project):
-    """Return other registered linked worktrees sharing the same Git common dir."""
-    cd = project.get("gitCommonDir")
-    if not cd and not project.get("networkWorktree") and os.path.isdir(project.get("path", "")):
-        cd = core.git_common_dir(project["path"])
-    if not cd:
-        return []
-    siblings = []
+    """Only boards with notes can affect a handoff. Never run Git in unrelated checkouts."""
     try:
         projects = core.load_catalog().get("projects", [])
     except (OSError, ValueError, core.HubError):
         return []
+    candidates = []
     for other in projects:
-        if other.get("id") == project.get("id"):
+        if other["id"] == project["id"]:
             continue
-        other_cd = other.get("gitCommonDir")
-        if not other_cd and not other.get("networkWorktree") and os.path.isdir(other.get("path", "")):
-            other_cd = core.git_common_dir(other["path"])
-        if other_cd == cd:
-            siblings.append(other)
-    return siblings
+        try:
+            if path_for(other).stat().st_size:
+                candidates.append(other)
+        except OSError:
+            continue
+    return worktrees.related(project, candidates)
 
 
 def _read_entries_only(project):
@@ -57,6 +52,35 @@ def _read_entries_only(project):
             return [json.loads(line) for line in deque(stream, maxlen=20) if line.strip()]
         rows = db.execute("SELECT pos FROM notes ORDER BY pos DESC LIMIT 20").fetchall()
         return [_read_at(stream, pos) for pos, in reversed(rows)]
+
+
+def notes_for(project, shas):
+    """Optional enrichment: never wait for a writer or repair/replace an index on a read."""
+    path = path_for(project)
+    if not shas or not path.is_file() or not path.stat().st_size:
+        return {}
+    lock = path.with_suffix(".lock")
+    guard = push_lock.acquire(lock, wait=False, create_parent=False) if lock.exists() else nullcontext()
+    try:
+        with guard, path.open("rb") as stream:
+            signature = _signature(path)
+            if signature[2] < _INDEX_THRESHOLD:
+                entries = [json.loads(line) for line in stream if line.strip()]
+            else:
+                cache = path.with_suffix(".sqlite3")
+                with closing(sqlite3.connect(cache.absolute().as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+                    state = db.execute("SELECT signature, pending FROM state").fetchone()
+                    if not state or state[1] is not None or tuple(json.loads(state[0])) != signature:
+                        raise core.HubError("留言板索引待刷新。")
+                    marks = ",".join("?" for _ in shas)
+                    positions = db.execute(f"SELECT pos FROM notes WHERE sha IN ({marks}) ORDER BY pos", tuple(shas))
+                    entries = [_read_at(stream, pos) for pos, in positions]
+            if signature != _signature(path):
+                raise core.HubError("留言板已变化。")
+    except push_lock.PushBusy:
+        raise core.HubError("留言板正在写入。") from None
+    return {item["sha"]: item for item in entries if isinstance(item, dict) and isinstance(item.get("sha"), str)
+            and item["sha"] in shas}
 
 
 def _merge_sibling_entries(project, entries, *, limit=20):

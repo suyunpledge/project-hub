@@ -51,7 +51,7 @@ python hub.py install-shortcuts
 
 ```powershell
 python installer/build.py --runtime-cache D:\shared\downloads --download
-python installer/verify.py dist\ProjectHub-Setup-1.5.1.exe
+python installer/verify.py dist\ProjectHub-Setup-1.6.0.exe
 ```
 
 `--runtime-cache` 可重复指定，也可用 `PROJECT_HUB_RUNTIME_CACHE` 指定以分号分隔的缓存目录。复用时只读取 [运行时清单](installer/runtimes.lock.json) 指定的归档并检查 SHA-256，不会执行其他项目的构建脚本。省略 `--download` 可离线构建，启用时仅下载缺失或校验不通过的归档到 `installer/cache`。自检在临时目录中安装和卸载，推送测试只用两个本地仓库。
@@ -66,7 +66,7 @@ python installer/verify.py dist\ProjectHub-Setup-1.5.1.exe
 | 侧栏 | 分组、置顶、拖动换组；Ctrl/Shift 多选后批量移组、加标签、置顶 |
 | 源码 | 文件树 + 语法高亮；查看工作区或任一分支；直接编辑保存 |
 | 变更 | 逐文件 diff，勾选文件提交到当前或**任意其他分支**（不切换工作区） |
-| 历史 | 按分支看提交记录与 diff |
+| 历史 | 查看分支历史，或切换到「提交轨迹」跨工作树核对提交、留言、审核回执和标签 |
 | 运行 / 问题 | 运行命令、实时输出、解析报错位置；保存即检查 Python/JS/JSON |
 | GitHub | 授权后一键「发布到 GitHub」（新建仓库 + 推送）；设置 Agent 可做的事 |
 | 推送审核 | 按 Agent 提供的预演编号核对分支、各地址的提交和文件差异，确认推送或退回审核意见 |
@@ -79,6 +79,22 @@ python installer/verify.py dist\ProjectHub-Setup-1.5.1.exe
 
 目录被移动时，项目页会提示「重新定位」；`hub prune` 清理已失效的登记。
 登记文件损坏时自动从备份恢复（坏文件另存为 `hub.corrupt-*.json`）。
+
+## 查找项目和核对提交轨迹
+
+项目改名后仍可按产品名查找。登记信息没有直接命中时，搜索会尝试本地项目根目录下的 README 一级标题、`package.json`、`pyproject.toml` 和 `Cargo.toml` 中的名称。返回的 `matchedName`、`matchSource` 说明匹配依据。确认路径后使用 `id:…` 引用，搜索不会更改项目名称、标签或分组。
+
+在总览点「提交轨迹」查看不同本地仓库的最近记录。点开一条记录即可查看这笔提交的改动、补记本机留言，或按原预演编号进入审核页。在项目的「历史」页也能直接切换到所有工作树的提交轨迹。
+
+```powershell
+hub activity --all --limit 20 --json
+hub activity id:my-project --limit 10 --json
+hub remote-status id:my-project --remote origin --tag v1.0.0 --json
+```
+
+- 轨迹读取本地 Git 引用日志，按仓库和完整 SHA 去重，包括分离的 HEAD。相同仓库的工作树共享轨迹，复制到不同目录的独立克隆分别统计。历史可能因引用日志过期、禁用或扫描上限而不完整。汇总会跳过网络目录，具体原因见 `skipped`。
+- 「Hub 提交」依据本地 Git 日志中的 Hub 标记。其他本地提交显示为「Git 提交」。提交作者、留言和入口均不能单独证明是哪位 Agent 执行了操作。
+- 本地标签、推送记录和旧回执不代表远端当前状态。在标签旁点「核实远端」会按实际推送地址分别核对标签对象。多个远端时先选名称。附注标签即便仍指向原提交，替换附注也会显示变化。标签核实不会创建、移动或推送任何标签，也不会更新跟踪分支。
 
 ## GitHub 与 MCP
 

@@ -34,7 +34,7 @@
   letter-spacing: -.025em; text-shadow: 0 2px 10px #02112655;
 }
 .home-head p { margin: 7px 0 0; font-size: var(--small); color: #cedeef; overflow-wrap: anywhere; text-shadow: 0 1px 4px #061327; }
-.home-actions { display: flex; gap: 10px; }
+.home-actions { display: flex; flex-wrap: wrap; gap: 10px; }
 .home-actions button { padding: 9px 16px; border-radius: 11px; font-weight: 600; }
 .home-actions .glass { background-color: #132744c7; }
 .home-actions .ico { width: 18px; height: 18px; }
@@ -210,6 +210,52 @@
   .home-table-wrap { flex: 1 0 255px; }
   .home-table tbody tr { padding: 12px; gap: 7px; }
 }
+@container workspace (max-width: 420px) {
+  .home-actions { width: 100%; gap: 6px; }
+  .home-actions button { flex: 1; padding-inline: 5px; }
+  .home-actions .ico { display: none; }
+}
+
+/* Local commit activity, opened on demand from the overview or history. */
+#activity-dialog { width: min(660px, 94vw); padding: 18px; }
+#activity-dialog .dlg-head { margin-bottom: 4px; }
+#activity-summary { margin: 0 0 12px; line-height: 1.6; }
+#activity-list { max-height: 64vh; overflow-y: auto; overscroll-behavior: contain; }
+.trail-coverage { color: var(--muted); font-size: 12px; padding: 8px; line-height: 1.6; overflow-wrap: anywhere; }
+.trail-coverage summary { cursor: pointer; }
+.trail-item { display: flex; align-items: center; justify-content: flex-start; width: 100%; padding: 12px 9px; gap: 12px;
+  text-align: left; border: 0; border-top: 1px solid var(--line); border-radius: 0; background: transparent; white-space: normal; }
+.trail-main { display: grid; gap: 4px; flex: 1; min-width: 0; }
+.trail-main > span, .trail-main > strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.trail-main > strong { font-size: 14px; font-weight: 600; }
+.trail-caption, .trail-item time { color: var(--muted); font-size: 12px; font-weight: 400; }
+.trail-item time { align-self: start; }
+.history-tools #hist-ref { flex: 1; max-width: none; min-width: 70px; }
+.history-tools #hist-scope { flex: 1; padding-inline: 6px; }
+.history-tools [aria-pressed="true"] { color: var(--accent); border-color: #7dd3fc5c; }
+#hist-list .trail-entry { background: transparent; border: 0; width: 100%; text-align: left; white-space: normal;
+  font-weight: 500; line-height: 1.5; overflow-wrap: anywhere; gap: 3px; }
+#hist-list .trail-entry:hover { background: #b6d7ff0e; }
+#hist-list .trail-entry.sel { background: #7aa2ff26; }
+.trail-entry .ref-chip { min-width: 0; overflow-wrap: anywhere; }
+.diff .trail-detail { padding: 18px; white-space: normal; overflow-wrap: anywhere; }
+.diff .trail-detail h4 { margin: 8px 0; font-size: 17px; }
+.trail-detail .sha { font-size: 12px; user-select: all; }
+.trail-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); margin: 16px 0; gap: 7px 16px; font-size: 13px; }
+.trail-facts dt, .trail-detail .hint { color: var(--muted); }
+.trail-facts dd { margin: 0; white-space: pre-wrap; }
+.trail-receipts { display: grid; gap: 6px; font-size: 12px; }
+.trail-tag { border-top: 1px solid var(--line); padding: 12px 0; }
+.trail-check { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.trail-check code { flex: 1 1 135px; min-width: 0; }
+.trail-check select { max-width: 100%; }
+.trail-result:not(:empty) { margin-top: 10px; font-size: 12px; color: var(--muted); }
+.trail-address { display: flex; align-items: baseline; gap: 4px 12px; flex-wrap: wrap; margin-top: 6px; }
+.trail-address b.ok { color: var(--ok); }
+.trail-address b.warn { color: var(--warn); }
+.trail-address code { max-width: 100%; overflow-wrap: anywhere; color: var(--text); }
+.trail-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+
 @media (prefers-reduced-transparency: reduce), (forced-colors: active) {
   .home::before, .home::after { display: none; }
   .home-actions .glass, .home-cards { background: var(--panel-solid); }

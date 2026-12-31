@@ -4,6 +4,16 @@ from __future__ import annotations
 from . import board, core
 
 
+def remote_status(project: dict, request: dict) -> dict:
+    from . import remote_state
+    for field in ("tag", "expectedTagObject", "expectedSha", "remote"):
+        if field in request and (not isinstance(request[field], str) or not request[field]):
+            raise core.HubError(f"{field} 需要非空字符串。", code="invalid_remote_argument")
+    return remote_state.inspect(project, request.get("branch"), request.get("remote"), request.get("to"),
+                                tag=request.get("tag"), expected_sha=request.get("expectedSha"),
+                                expected_tag_object=request.get("expectedTagObject"))
+
+
 def commit(project: dict, request: dict) -> dict:
     if "expectedHead" in request and request["expectedHead"] is None:
         raise core.HubError("expectedHead 需要完整提交 SHA。", code="invalid_expected_head")

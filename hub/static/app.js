@@ -68,7 +68,8 @@ const PLACEHOLDER = `<div class="placeholder"><div>${ico("code")}<div>选择文�
 
 const dismissedPushPreviews = new Set();
 let registryRequest = 0, appliedRegistry = 0;
-let sidebarTimer, sidebarVersion = 0, sidebarIds = [], sidebarTag = null, sidebarNotice = "";
+let sidebarTimer, sidebarVersion = 0, sidebarMatches = new Map(), sidebarTag = null, sidebarNotice = "";
+const matchedLabel = (p, match) => match?.matchedName ? `${match.matchedName} · ${p.name}` : p.name;
 async function loadRegistry(showHome = true) {
   const request = ++registryRequest;
   const reg = await api("registry");
@@ -146,15 +147,15 @@ function filterSidebar(tag = null) {
   const version = ++sidebarVersion;
   clearTimeout(sidebarTimer);
   sidebarTag = tag;
-  sidebarIds = [];
+  sidebarMatches.clear();
   sidebarNotice = q ? "正在筛选…" : "";
   renderSidebar();
   if (!q) return;
   sidebarTimer = setTimeout(async () => {
     try {
-      const ids = await api("search?" + qs({q: tag ? "" : q, tag, view: "ids"}));
+      const hits = await api("search?" + qs({q: tag ? "" : q, tag, view: "matches"}));
       if (version !== sidebarVersion) return;
-      sidebarIds = ids;
+      sidebarMatches = new Map(hits.map((hit) => [hit.id, hit]));
       sidebarNotice = "没有匹配的项目";
     } catch (error) {
       if (version !== sidebarVersion) return;
@@ -170,7 +171,7 @@ function renderSidebar() {
   const q = $("#search").value.trim();
   const nav = $("#groups");
   const projects = new Map(S.reg.projects.map((p) => [p.id, p]));
-  const matching = q ? sidebarIds.map((id) => projects.get(id)).filter(Boolean) : S.reg.projects;
+  const matching = q ? [...sidebarMatches.keys()].map((id) => projects.get(id)).filter(Boolean) : S.reg.projects;
   const byGroup = new Map();
   for (const p of matching) {
     if (!byGroup.has(p.group)) byGroup.set(p.group, []);
@@ -221,7 +222,7 @@ function renderSidebar() {
     for (const p of ps) {
       const it = h("button", { type: "button", className: "proj-item" + (p.id === S.pid ? " active" : "") +
         (SEL.has(p.id) ? " selected" : ""), draggable: true, title: p.path + "\nCtrl/Shift+点击可多选" },
-        `${avatar(p)}<span class="nm-wrap"><span class="nm">${p.pinned ? '<svg class="ico pin-mark"><use href="#i-star"/></svg>' : ""}${esc(p.name)}</span>` +
+        `${avatar(p)}<span class="nm-wrap"><span class="nm">${p.pinned ? '<svg class="ico pin-mark"><use href="#i-star"/></svg>' : ""}${esc(matchedLabel(p, sidebarMatches.get(p.id)))}</span>` +
         ((p.tags || []).length ? `<span class="tags">${p.tags.slice(0, 2).map((t) => tagChip(t, true)).join("")}` +
           (p.tags.length > 2 ? `<span class="more">+${p.tags.length - 2}</span>` : "") + "</span>" : "") +
         `</span><span class="st">` +
@@ -273,6 +274,8 @@ async function selectProject(pid, keepTab = false) {
   showCommitRetry(pid);
   changeOffset = 0;
   historyPage = null;
+  historyRequest++;
+  showHistoryMode(false);
   $("#hist-pages").hidden = true;
   if (!keepTab) location.hash = pid;
   S.openFile = null; S.fileRef = ""; S.expanded = Object.create(null); S.chgSel = null; S.selectedChanges = null;
@@ -340,9 +343,11 @@ async function refreshProject() {
   renderStats();
   $("#cnt-changes").textContent = gi.git && gi.changes.length ? gi.changes.length : "";
   const refs = gi.git ? gi.branches.map((b) => b.name) : [];
-  $("#src-ref").innerHTML = `<option value="">工作区</option>` + refs.map((r) => `<option value="${esc(r)}">⑂ ${esc(r)}</option>`).join("");
+  $("#src-ref").innerHTML = `<option value="">工作区</option>` + (gi.branches || [])
+    .map((b) => `<option value="${esc(b.revision || b.name)}">⑂ ${esc(b.name)}</option>`).join("");
   selectRevision($("#src-ref"), S.fileRef);
-  $("#hist-ref").innerHTML = refs.map((r) => `<option ${r === gi.branch ? "selected" : ""}>${esc(r)}</option>`).join("");
+  $("#hist-ref").innerHTML = (gi.branch === "(detached)" ? `<option value="HEAD">当前提交 · ${esc(gi.head)}</option>` : "") +
+    refs.map((r) => `<option ${r === gi.branch ? "selected" : ""}>${esc(r)}</option>`).join("");
   if (histRef) selectRevision($("#hist-ref"), histRef);
   $("#branch-list").innerHTML = refs.map((r) => `<option value="${esc(r)}">`).join("");
   if (!$("#run-cmd").dataset.touched || $("#run-cmd").dataset.pid !== S.pid) { $("#run-cmd").value = p.run || ""; $("#run-cmd").dataset.pid = S.pid; delete $("#run-cmd").dataset.touched; }
@@ -361,8 +366,10 @@ function renderStats() {
   const live = S.reg.projects.find((x) => x.id === S.pid);
   let html;
   if (gi.git) {
-    const opts = gi.branches.map((b) => `<option ${b.name === gi.branch ? "selected" : ""}>${esc(b.name)}</option>`).join("");
-    const last = gi.branches.find((b) => b.name === gi.branch);
+    const current = gi.branches.find((b) => b.name === gi.branch);
+    const special = !current ? `<option selected disabled value="${esc(gi.branch)}">${gi.detached ? "分离的 HEAD" : esc(gi.branch)}</option>` : "";
+    const opts = special + gi.branches.map((b) => `<option ${b.name === gi.branch ? "selected" : ""}>${esc(b.name)}</option>`).join("");
+    const last = gi.detachedCommit || current;
     // size to the longest branch name (bold text measures short in auto-width selects)
     const longest = gi.branches.reduce((length, b) => Math.max(length, b.name.length), gi.branch.length);
     html = card("#6d8cff", "branch", "当前分支", `<select id="branch-switch" title="切换工作区分支" style="width:calc(${(longest * 1.15).toFixed(1)}ch + 36px)">${opts || `<option>${esc(gi.branch)}</option>`}</select>`,
@@ -415,7 +422,10 @@ function switchTab(tab, token = null) {
   $$(".tab").forEach((t) => (t.hidden = t.id !== "tab-" + tab));
   renderPushBanner();
   if (tab === "changes") renderChanges();
-  if (tab === "history") loadHistory(token);
+  if (tab === "history") {
+    if (token?.activity) loadHistory(token.sha, 0, null, true);
+    else loadHistory(token, 0, null, !token && historyActivity);
+  }
   if (tab === "push") loadPushReview(token);
   if (tab === "board") loadBoard();
   if (tab === "problems") renderProblems();
@@ -678,7 +688,7 @@ function renderChanges() {
     };
     list.append(row);
   }
-  $("#cm-branch").placeholder = `当前分支：${gi.branch}`;
+  $("#cm-branch").placeholder = gi.detached ? "填写目标分支，或保留分离的 HEAD" : `当前分支：${gi.branch}`;
   syncSelectAll(gi.changes);
   updateCommitHint();
 }
@@ -698,6 +708,10 @@ function updateCommitHint() {
   const gi = S.proj.gitInfo;
   const b = $("#cm-branch").value.trim();
   const exists = gi.branches.some((x) => x.name === b);
+  if (!b && gi.detached) {
+    $("#cm-hint").textContent = `当前提交 ${gi.head} 未检出分支。留空将提交到分离的 HEAD，推送前需要建立分支。`;
+    return;
+  }
   $("#cm-hint").textContent = !b || b === gi.branch ? `直接提交到当前分支 ${gi.branch}` :
     exists ? `提交到分支 ${b}：在它的最新提交上叠加所选文件的当前内容，不切换工作区` :
       `将从 ${gi.branch} 新建分支 ${b} 并提交，不切换工作区`;
@@ -1169,15 +1183,26 @@ if ($("#board-copy-path")) $("#board-copy-path").onclick = guard(async () => {
 /* ------------------------------------------------------------ history */
 
 const historyPageSize = 80;
-let historyPage = null, historyRequest = 0;
-const loadHistory = guard(async (focusSha = null, offset = 0, revision = null) => {
+let historyPage = null, historyRequest = 0, historyActivity = false;
+function showHistoryMode(activity) {
+  historyActivity = activity;
+  $("#hist-ref").hidden = activity;
+  $("#hist-scope").hidden = !activity;
+  $("#hist-activity").textContent = activity ? "分支历史" : "提交轨迹";
+  $("#hist-activity").setAttribute("aria-pressed", String(activity));
+}
+const loadHistory = guard(async (focusSha = null, offset = 0, revision = null, activity = false) => {
   const request = ++historyRequest;
-  if (focusSha) selectRevision($("#hist-ref"), focusSha);
+  showHistoryMode(activity);
+  if (!activity && focusSha) selectRevision($("#hist-ref"), focusSha);
   const pid = S.pid, ref = $("#hist-ref").value;
   $("#hist-detail").replaceChildren();
+  $("#hist-list").replaceChildren();
   $("#hist-pages").hidden = true;
   if (!S.proj?.gitInfo.git) { $("#hist-list").innerHTML = `<div class="note muted" style="padding:12px">非 git 仓库</div>`; return; }
-  const page = await api(`projects/${pid}/log?` + qs({ ref: revision || ref || "HEAD", pageSize: historyPageSize, offset }));
+  if (activity) return commitActivity.project(pid, request, focusSha);
+  const branch = S.proj.gitInfo.branches.find((b) => b.name === ref);
+  const page = await api(`projects/${pid}/log?` + qs({ ref: revision || branch?.ref || ref || "HEAD", pageSize: historyPageSize, offset }));
   if (pid !== S.pid || request !== historyRequest || ref !== $("#hist-ref").value) return;
   const log = page.commits;
   historyPage = { pid, ref, offset, revision: page.revision };
@@ -1531,14 +1556,29 @@ const settingsDialog = guard(async () => {
   await loadRegistry(); await refreshProject();
 });
 
-function agentHelp() {
+async function agentHelp() {
   const pid = S.pid ? "id:" + S.pid : "<项目>";
-  const cli = S.cfg.installed ? ".\\hub.cmd" : "python hub.py";
-  const snippet = `cd -LiteralPath '${S.cfg.cliDirectory.replaceAll("'", "''")}'
+  const quoted = (value) => "'" + value.replaceAll("'", "''") + "'";
+  let command = S.cfg.cliCommand;
+  if (!command) {
+    // An already running 1.5.x server can serve new static files after a source update.
+    const config = await api("mcp-config?workflow=1");
+    const entry = JSON.parse(config.json).mcpServers["project-hub-workflow"];
+    if (entry?.args?.slice(-2).join(" ") !== "mcp --workflow") throw new Error("请重启 Project Hub 后再复制开发配置。");
+    command = [entry.command, ...entry.args.slice(0, -2)];
+  }
+  const [program, ...args] = command;
+  const cli = "& $hubProgram @hubArgs";
+  const snippet = `$hubProgram = ${quoted(program)}
+$hubArgs = @(${args.map(quoted).join(", ")})
 ${cli} find "关键词" --json
+${cli} activity ${S.pid ? quoted(pid) : "--all"} --limit 10 --json
+# 核实发布标签时，使用轨迹中的标签名和完整 SHA
+# ${cli} remote-status ${quoted(pid)} --remote origin --tag '标签名' --expect-sha '提交 SHA' --expect-tag-object '标签对象编号' --json
 $agentBranch = 'agent/feature-x'
 # 开始编辑前，记下目标分支（新分支则取建分支基准）的完整 SHA
 $start = ${cli} status '${pid.replaceAll("'", "''")}' --change-limit 0 --json | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or !$start.git) { throw "请先核对登记项目和 Git 工作树" }
 $target = $start.branches | Where-Object { $_.ref -ceq "refs/heads/$agentBranch" }
 $baseSha = if ($target) { $target.fullSha } else { $start.headSha }
 $baseline = @()
@@ -1559,7 +1599,8 @@ if (!$preview.previewId) { $preview | ConvertTo-Json -Depth 8; throw "请核对�
 if ($preview.reviewUrl) {
   $preview.reviewUrl
 } elseif ($preview.desktopArguments) {
-  "在 Hub 目录的另一个终端打开审核页：${cli} desktop --open '$($preview.desktopArguments[-1])'"
+  "在同一 PowerShell 中打开审核页"
+  # ${cli} desktop --open $preview.desktopArguments[-1]
 }
 $preview.preflight
 
@@ -1577,7 +1618,7 @@ $review = ${cli} push-review '${pid.replaceAll("'", "''")}' --preview-id $previe
 ${cli} check '${pid.replaceAll("'", "''")}'
 ${cli} run '${pid.replaceAll("'", "''")}' --timeout 20`;
   dialog("给 Agent 的用法（PowerShell / MCP）",
-    `<p class="hint">使用 <code>${esc(cli)} mcp --workflow</code> 接入开发工具。先用 <code>hub_remote_status</code> 核对推送地址，再提交、预演和送审。正式推送需预演编号，GitHub 的 Agent 权限在「GitHub」设置中管理。</p>` +
+    `<p class="hint">使用 <code>hub_activity</code> 查看跨工作树提交和预演回执，使用 <code>hub_remote_status</code> 单独核实远端。正式推送需预演编号，GitHub 的 Agent 权限在「GitHub」设置中管理。</p>` +
     `<button type="button" class="ghost small" data-copy-workflow>${ico("copy", "sm")}复制开发连接 MCP 配置</button>` +
     `<pre id="agent-help-pre">${esc(snippet)}</pre>` +
     `<div style="display:flex;align-items:center;justify-content:space-between;margin-top:8px"><span class="hint">详细协议与错误恢复约定见仓库内的 AGENTS.md。</span><button type="button" class="ghost small" data-copy-agent>${ico("copy", "sm")}复制命令模板</button></div>`,
@@ -1597,7 +1638,7 @@ $("#search").oninput = () => filterSidebar();
 $("#btn-add").onclick = $("#btn-add2").onclick = addDialog;
 $("#btn-scan").onclick = $("#btn-scan2").onclick = scanDialog;
 $("#btn-group").onclick = groupDialog;
-$("#btn-agent").onclick = agentHelp;
+$("#btn-agent").onclick = guard(agentHelp);
 $("#btn-settings").onclick = settingsDialog;
 $$("#tabs button").forEach((b) => (b.onclick = () => {
   if (b.dataset.tab === "push" && S.tab === "push") return loadPushReview(reviewToken);
@@ -1719,7 +1760,8 @@ async function sendCommit(pid, body, retry = false) {
   if (r.status === "no_changes") { toast(r.message); await refreshProject(); return; }
   let action = r.replayed || r.recovered ? "已核实提交" : "已提交到";
   if (r.originalCandidateSha && !r.replayed) action = "已将原改动补交到";
-  toast(`${action} ${r.branch} · ${r.sha.slice(0, 8)}`);
+  toast(`${action} ${r.branch || "分离的 HEAD"} · ${r.sha.slice(0, 8)}`);
+  if (r.nextPreviewHint) toast(r.nextPreviewHint);
   if (r.board?.recorded === false) toast(r.board.message, true);
   refreshBoardSummary(pid);
   if (!retry) {
@@ -1766,6 +1808,13 @@ $("#commit-form").onsubmit = guard(async (e) => {
 });
 $("#btn-git-init").onclick = guard(async () => { await api(`projects/${S.pid}/git-init`, {}); await refreshProject(); toast("已初始化 git 仓库"); });
 $("#hist-ref").onchange = () => loadHistory();
+$("#hist-activity").onclick = () => {
+  history.replaceState(null, "", "#" + encodeURIComponent(S.pid) + ":history" + (historyActivity ? "" : ":activity"));
+  loadHistory(null, 0, null, !historyActivity);
+};
+$("#hist-refresh").onclick = () => loadHistory(null, 0, null, historyActivity);
+$("#home-activity").onclick = guard(commitActivity.catalog);
+$("#activity-close").onclick = () => $("#activity-dialog").close();
 $("#hist-prev").onclick = () => loadHistory(null, historyPage.offset - historyPageSize, historyPage.revision);
 $("#hist-next").onclick = () => loadHistory(null, historyPage.offset + historyPageSize, historyPage.revision);
 $("#run-cmd").oninput = (e) => (e.target.dataset.touched = "1");
@@ -1834,10 +1883,12 @@ async function openFromHash() {
     await selectProject(pid, !!tab);
     if (pid !== S.pid || location.hash !== hash) return false;
   }
-  if (tab === "push") switchTab(tab, file[0] || null);
+  if (tab === "history" && file[0] === "activity") {
+    switchTab("history", { activity: true, sha: file[1] || null });
+  } else if (tab === "push") switchTab(tab, file[0] || null);
   else if (tab && (opening || tab !== S.tab)) switchTab(tab);
   if (opening && tab) await loadFiles();
-  if (tab !== "push" && file.length && pid === S.pid && location.hash === hash) await openFile(file.join(":"));
+  if (tab !== "push" && tab !== "history" && file.length && pid === S.pid && location.hash === hash) await openFile(file.join(":"));
   return true;
 }
 window.addEventListener("hashchange", guard(openFromHash));
@@ -2128,7 +2179,7 @@ function homeRow(p, group) {
   const review = p.pendingPush ? `<button class="st-chip push" data-jump-review="${esc(p.pendingPush.previewId)}" title="打开推送审核">${ico("shield")}待审</button>` : "";
   const subject = p.lastCommit?.subject || "—";
   return `<tr data-id="${esc(p.id)}"><td><div class="cell-name">${avatar(p)}<div>` +
-    `<button class="project-link" title="${esc(p.path)}"><b>${p.pinned ? ico("star", "pin-mark") : ""}${esc(p.name)}</b></button>` +
+    `<button class="project-link" title="${esc(p.path)}"><b>${p.pinned ? ico("star", "pin-mark") : ""}${esc(matchedLabel(p, homeMatches.get(p.id)))}</b></button>` +
     `<div class="tags">${(p.tags || []).slice(0, 3).map((t) => tagChip(t, true)).join("")}</div></div></div></td>` +
     `<td><span class="group-chip" style="--gc:${esc(group.color)}" title="${esc(group.name)}"><span class="group-name">${esc(group.name)}</span></span></td>` +
     `<td>${p.git ? `<span class="branch" title="${esc(p.branch)}">${ico("branch", "sm")}<code>${esc(p.branch || "—")}</code></span>` : "—"}</td>` +
@@ -2138,6 +2189,8 @@ function homeRow(p, group) {
     `<td class="remote-cell">${remoteCell(p)}</td></tr>`;
 }
 
+let homeSearchTimer, homeSearchVersion = 0;
+const homeMatches = new Map();
 function renderHomeTable(filter = S.homeFilter || "all", resetScroll = false) {
   S.homeFilter = filter;
   for (const b of $$("#home-cards .home-card")) {
@@ -2150,7 +2203,7 @@ function renderHomeTable(filter = S.homeFilter || "all", resetScroll = false) {
   const terms = $("#home-query").value.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const rows = (S.homeRows || S.reg.projects).filter((p) => {
     if (!homeFilters[filter](p)) return false;
-    if (!terms.length) return true;
+    if (!terms.length || homeMatches.has(p.id)) return true;
     const text = [p.name, p.id, p.path, p.branch, group(p).name, ...(p.tags || [])].join(" ").toLowerCase();
     return terms.every((q) => text.includes(q));
   });
@@ -2185,7 +2238,21 @@ $("#home-table").onclick = guard(async (ev) => {
   if (ev.target.closest("[data-verify]")) return verifyProjects(S.homeRows.filter((p) => p.id === pid));
   return selectProject(pid);
 });
-$("#home-query").oninput = $("#home-sort").onchange = () => renderHomeTable(undefined, true);
+$("#home-sort").onchange = () => renderHomeTable(undefined, true);
+$("#home-query").oninput = () => {
+  clearTimeout(homeSearchTimer);
+  const request = ++homeSearchVersion;
+  homeMatches.clear();
+  renderHomeTable(undefined, true);
+  const q = $("#home-query").value.trim();
+  if (q.length < 2 || $("#home-table tr[data-id]")) return;
+  homeSearchTimer = setTimeout(guard(async () => {
+    const hits = await api("search?" + qs({q, view: "matches", strict: 1}));
+    if (request !== homeSearchVersion || q !== $("#home-query").value.trim()) return;
+    hits.forEach((hit) => homeMatches.set(hit.id, hit));
+    renderHomeTable();
+  }), 140);
+};
 $("#home-add").onclick = addDialog;
 $("#btn-home").onclick = guard(async () => {
   if (S.pid && !canLeaveFile()) return;
@@ -2227,7 +2294,7 @@ if ($("#btn-sync")) $("#btn-sync").onclick = guard(async () => {
     toast(res.message || "已同步远端分支");
     if (S.pid !== id) return;
     await refreshProject();
-    if (S.tab === "history") loadHistory();
+    if (S.tab === "history") loadHistory(null, 0, null, historyActivity);
     if (S.tab === "source") loadFiles();
   } finally { btn.disabled = false; }
 });
@@ -2423,7 +2490,7 @@ function runPalette(now = false, more = false) {
       PAL.items = res.map((p) => ({kind: "project", p}));
       $("#pal-results").innerHTML = res.length ? res.map((p, i) =>
         `<div class="pal-item" data-i="${i}">${avatar(p)}<div class="pal-main"><b>${esc(p.name)}</b>` +
-        `<span class="muted small">${esc(p.groupName)} · ${esc(p.path)}</span></div>` +
+          `<span class="muted small">${p.matchedName ? esc(p.matchedName) + " · " : ""}${esc(p.groupName)} · ${esc(p.path)}</span></div>` +
         `<div class="pal-tags">${(p.tags || []).slice(0, 3).map((t) => tagChip(t, true)).join("")}${p.fuzzy ? '<span class="st-chip">模糊</span>' : ""}</div></div>`).join("")
         : `<div class="pal-empty">${q ? `没有匹配「${esc(q)}」的项目。按 Tab 改为在代码中搜索。` : "还没有登记项目"}</div>`;
       if (res.length < result.total) {

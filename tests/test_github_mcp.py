@@ -8,7 +8,6 @@ import os
 import subprocess
 import tempfile
 import threading
-import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -186,10 +185,17 @@ class GitHubMcpTests(unittest.TestCase):
         self.assertIsNone(mcp_server.handle({"jsonrpc": "2.0", "method": "notifications/initialized"}))
         tools = mcp_server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
         self.assertIn("github_publish_project", {t["name"] for t in tools})
+        trace = next(t for t in tools if t["name"] == "hub_activity")
+        self.assertTrue(trace["annotations"]["readOnlyHint"])
+        self.assertFalse(trace["annotations"]["openWorldHint"])
         unknown = mcp_server.handle({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "nope"}})
         self.assertEqual(unknown["error"]["code"], -32602)
         p = self.make_project()
         github.connect("token", TOKEN, {"push": False})
+        err, activity = self.call("hub_activity", {"project": "id:" + p["id"]})
+        self.assertFalse(err, activity)
+        self.assertFalse(activity["remoteChecked"])
+        self.assertNotIn(TOKEN, json.dumps(activity))
         err, body = self.call("github_publish_project", {"project": p["ref"] if "ref" in p else p["id"]})
         self.assertTrue(err)
         self.assertEqual(body["code"], "github_not_granted")

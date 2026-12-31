@@ -155,6 +155,7 @@ def relocate(ref: str, new_path: str) -> dict:
                 os.path.normcase(os.path.normpath(full)) == os.path.normcase(os.path.normpath(p["path"]))):
             raise core.HubError("原网络挂载当前不可用。请恢复连接后再重新定位此目录。", code="repository_unavailable")
         p["path"] = full
+        p.pop("gitCommonDir", None)
         p.pop("networkGitStorage", None)
         if network:
             git_root = core._network_git_root(full, key)

@@ -11,6 +11,16 @@ from pathlib import Path
 from . import core
 
 
+def cli_command() -> list[str]:
+    """Use the running installation and registry, independent of the client's PATH."""
+    python = Path(sys.executable)
+    if python.name.lower() == "pythonw.exe" and python.with_name("python.exe").is_file():
+        python = python.with_name("python.exe")
+    host = core.ROOT / "HubCli.exe"
+    cmd = [str(host)] if core.INSTALLED and host.is_file() else [str(python), str(core.ROOT / "hub.py")]
+    return [*cmd, "--data", str(core.DATA_DIR.resolve())]
+
+
 @dataclass(frozen=True)
 class Profile:
     name: str
@@ -19,13 +29,7 @@ class Profile:
     guidance: str
 
     def command(self) -> list[str]:
-        python = Path(sys.executable)
-        if python.name.lower() == "pythonw.exe" and python.with_name("python.exe").is_file():
-            python = python.with_name("python.exe")
-        # A registered client must still work if this PC's Python is later removed.
-        host = core.ROOT / "HubCli.exe"
-        cmd = [str(host)] if core.INSTALLED and host.is_file() else [str(python), str(core.ROOT / "hub.py")]
-        cmd.extend(["--data", str(core.DATA_DIR.resolve()), "mcp"])
+        cmd = [*cli_command(), "mcp"]
         if self.flag:
             cmd.append(self.flag)
         return cmd
@@ -33,13 +37,15 @@ class Profile:
 
 CATALOG = Profile(
     "project-hub-catalog", "--catalog-only", ("hub_catalog", "hub_search", "hub_info", "hub_organize"),
-    " 此连接仅供整理，提交与推送请使用 Project Hub 开发连接（mcp --workflow）。",
+    " 可向 hub_info 传 includeActivity=true 查看跨工作树的近期本地提交和标签。"
+    "提交、核实远端与推送请使用 Project Hub 开发连接（mcp --workflow）。",
 )
 WORKFLOW = Profile(
     "project-hub-workflow", "--workflow",
-    (*CATALOG.tools, "hub_overview", "hub_remote_status", "hub_status", "hub_commit", "hub_board",
+    (*CATALOG.tools, "hub_overview", "hub_activity", "hub_remote_status", "hub_status", "hub_commit", "hub_board",
      "hub_board_record", "hub_push", "hub_push_review", "hub_push_history"),
-    " 用 hub_remote_status 核实推送地址，hub_status 核对工作区。hub_commit 指定 files、goal、expectedHead 和 requestId。"
+    " 用 hub_activity 查看跨工作树提交轨迹。atCheckoutHead 为假时先核对工作树和版本，不自动切换分支。"
+    "用 hub_remote_status 核实推送地址，hub_status 核对工作区。hub_commit 指定 files、goal、expectedHead 和 requestId。"
     "按 nextPreviewArguments 调用 hub_push 预演。正式推送必须使用预演编号。"
     "核对目标和授权，按 preflight.nextAction 交给人工审核或在用户要求推送时使用 pushArguments。"
     "用 hub_push_review 按原编号查回执，结果不明时按 retryArguments 核对，不要换编号重发。",

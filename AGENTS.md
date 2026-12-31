@@ -22,6 +22,8 @@ python hub.py find --tag 发布 --tag 客户端 --json
 python hub.py find --missing --json    # 找到目录已失效的登记
 python hub.py status <项目>            # 当前分支 + 未提交改动
 python hub.py status <项目> --change-limit 100 --change-offset 0 --json
+python hub.py activity <项目> --limit 20 --json
+python hub.py activity --all --limit 20 --json
 python hub.py add <目录> --group "分组名"   # 登记新项目（分组不存在会自动创建）
 python hub.py scan <用户主目录> --add    # 扫描目录（向下 2 层），把找到的项目都登记为未分组
 ```
@@ -39,6 +41,24 @@ python hub.py tag <项目> --add 发布 --add 客户端 --json
 python hub.py tag <项目> --remove 发布
 python hub.py tag <项目> --json          # 查看当前标签
 ```
+
+### 核对最新提交和标签
+
+登记信息没有直接命中时，`find` 和 `hub_search` 也检查本地项目 README 一级标题和包名。根据 `matchedName`、`matchSource` 及实际目录识别改过名的项目。别名只用于检索，写操作仍使用结果中的 `ref`。
+
+整理连接可用 `hub_info` 的 `includeActivity: true` 查看最近 5 笔本地提交。开发连接使用 `hub_activity`，传 `project` 查单个仓库，或单独传 `allProjects: true` 合并本机登记库的工作树。核对 `skipped`、`scanTruncated` 和 `warnings`，不要把未读取的仓库说成没有提交。
+
+轨迹以本地引用日志为依据。区分记录提交时的 `branchLogs`、工作树的 `headLogs`、当前正好指向该提交的 `branches` 和本地 `tags`。标签存在不代表已合入主分支。若 `atCheckoutHead` 为假，`checkoutSha` 是登记目录当前检出的版本。可用 `worktrees` 核对提交来源的目录，不能凭 SHA 相同猜测工作树，也不要自动切换分支。
+
+回执在 `receipts` 中，使用该条回执的项目和编号查看原审核结果。只有明确要求补记时，才将 `boardRecordArguments` 连同核实的目标传给 `hub_board_record`。
+
+核实标签时把 `tags[].checkArguments` 原样传给 `hub_remote_status`，有多个远端时补充 `remote`。命令行可用以下形式。
+
+```powershell
+python hub.py remote-status id:my-project --remote origin --tag v1.0.0 --expect-sha <完整提交SHA> --expect-tag-object <标签对象SHA> --json
+```
+
+仅当所有地址标签对象一致时 `matches` 为真，退出码为 0。已核实但有变化或缺失时退出码为 1，无法核实或参数无效时为 2。收到 `remote_check_stale` 请刷新轨迹。不要将 Git 标签传给分支推送命令。
 
 ## 1.5 给项目分类（分组）
 

@@ -46,10 +46,12 @@ def _one_edit(word: str, candidate: str) -> bool:
         word[i:i + 2] == candidate[i:i + 2][::-1] and word[i + 2:] == candidate[i + 2:])
 
 
-def _rank(project: dict, group_name: str, words: list[str], phrase: str, fuzzy: bool):
+def _rank(project: dict, group_name: str, words: list[str], phrase: str, fuzzy: bool, *, product=""):
     # Keep individual labels separate: letters from unrelated tags must not form an acronym.
     fields = [("identity", value, 40) for value in (project["id"], project["name"])]
     fields.extend(("tag", tag, 28) for tag in project.get("tags", []))
+    if product:
+        fields.append(("product", product, 32))
     fields.extend([("group", group_name, 16), ("group", project["group"], 16),
                    ("description", project.get("description", ""), 10), ("path", project["path"].replace("\\", "/"), 5)])
     strict = [0] * len(words)
@@ -61,15 +63,17 @@ def _rank(project: dict, group_name: str, words: list[str], phrase: str, fuzzy: 
         value = unicodedata.normalize("NFKC", value)
         folded = value.casefold()
         identity = field == "identity"
-        named = identity or field == "tag"
+        named = identity or field in ("tag", "product")
         if field == "path" and folded == phrase:
             return 200, False
         if identity and folded == phrase:
             phrase_bonus = 100
+        elif field == "product" and folded == phrase:
+            phrase_bonus = max(phrase_bonus, 35)
         elif identity and _NAME_SEPARATORS.sub("", folded) == _NAME_SEPARATORS.sub("", phrase):
             phrase_bonus = max(phrase_bonus, 60)
         parts = _parts(value) if named or any(word in folded for word in words) else ()
-        compact = _NAME_SEPARATORS.sub("", folded) if identity else ""
+        compact = _NAME_SEPARATORS.sub("", folded) if identity or field == "product" else ""
         initials = "".join(part[0] for part in parts) if named else ""
         for i, word in enumerate(words):
             points = 0
@@ -77,6 +81,9 @@ def _rank(project: dict, group_name: str, words: list[str], phrase: str, fuzzy: 
                 points = weight + (45 if identity else 8)
             elif word in parts:
                 points = weight + 8
+            elif field == "product":
+                if compact and compact == _NAME_SEPARATORS.sub("", word):
+                    points = weight
             elif word in folded:
                 # "api" at the middle of "rapid" is usually a different word. Short
                 # Latin fragments still work at the beginning of a name component.
@@ -118,6 +125,21 @@ def search_projects(query: str, group: str | None = None, tags: list[str] | None
     words = list(dict.fromkeys(phrase.split()))
     required = {_fold(t.strip()) for t in tags or []}
     out = []
+    eligible = []
+
+    def include(p, score, is_fuzzy, **extra):
+        exists = os.path.isdir(p["path"])
+        if missing and exists:
+            return
+        if kind and (not exists or _fold(kind) not in core.detect(p["path"])["kinds"]):
+            return
+        item = {**p, "ref": "id:" + p["id"], "tags": p.get("tags", []), **extra,
+                "groupName": groups.get(p["group"], p["group"]), "exists": exists,
+                "score": score + (5 if p.get("pinned") else 0)}
+        if is_fuzzy:
+            item["fuzzy"] = True
+        out.append(item)
+
     for p in reg["projects"]:
         if selected and selected["id"] != p["group"]:
             continue
@@ -130,20 +152,26 @@ def search_projects(query: str, group: str | None = None, tags: list[str] | None
                 continue
             score = 150
         elif words:
+            eligible.append(p)
             ranked = _rank(p, group_name, words, phrase, fuzzy)
             if ranked is None:
                 continue
             score, is_fuzzy = ranked
-        exists = os.path.isdir(p["path"])
-        if missing and exists:
-            continue
-        if kind and (not exists or _fold(kind) not in core.detect(p["path"])["kinds"]):
-            continue
-        item = {**p, "ref": "id:" + p["id"], "tags": p.get("tags", []), "groupName": group_name,
-                "exists": exists, "score": score + (5 if p.get("pinned") else 0)}
-        if is_fuzzy:
-            item["fuzzy"] = True
-        out.append(item)
+        include(p, score, is_fuzzy)
+
+    # Real projects often retain a historic checkout name after a rename.
+    # Never expand an exact id, scan on a direct hit, or use guesses as write targets.
+    if (eligible and not missing and not any(not p.get("fuzzy") for p in out)
+            and any(len(w) >= (3 if w.isascii() else 2) for w in words)):
+        from . import project_names
+        matched = {}
+        for p, label, source in project_names.candidates(eligible):
+            ranked = _rank(p, groups.get(p["group"], p["group"]), words, phrase, False, product=label)
+            if ranked and (p["id"] not in matched or ranked[0] > matched[p["id"]][1]):
+                matched[p["id"]] = p, ranked[0], label, source
+        out = [p for p in out if p["id"] not in matched]
+        for p, score, label, source in matched.values():
+            include(p, score, False, matchedName=label, matchSource=source)
     return sorted(out, key=lambda r: (bool(r.get("fuzzy")), -r["score"], r["id"]))
 
 

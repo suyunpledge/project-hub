@@ -16,6 +16,8 @@
     python hub.py group-edit <group> [--rename N] [--color C] [--desc D] [--delete]
     python hub.py ungroup <project>...
     python hub.py status <project>
+    python hub.py activity <project> | --all          # 含其他工作树的本地提交
+    python hub.py remote-status <project> --tag <标签> [--remote origin]
     python hub.py commit <project> -m "msg" [-b branch] [--base ref] [--author "N <e>"] [files...]
     python hub.py check <project> [--no-command]      # exit 1 on errors
     python hub.py run <project> [--cmd "..."] [--timeout 30]   # exit 1 on errors
@@ -128,11 +130,18 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("project")
     s.add_argument("--commit", help="要补记留言的完整提交 SHA")
     s.add_argument("--goal", help="补记目标，默认使用提交说明")
-    s = sp.add_parser("remote-status", help="只读核实实际推送地址的分支和分叉情况")
+    s = sp.add_parser("activity", help="只读查看本仓库各工作树最近的提交、留言和推送记录")
+    s.add_argument("project", nargs="?")
+    s.add_argument("--all", action="store_true", help="按仓库合并本地工作树，跳过网络项目")
+    s.add_argument("--limit", type=int, default=20, help="最近的提交数，1 到 100")
+    s = sp.add_parser("remote-status", help="只读核实推送目标的分支或标签")
     s.add_argument("project")
     s.add_argument("-b", "--branch", help="本地分支，默认当前分支")
     s.add_argument("--remote", help="推送远端")
     s.add_argument("--to", help="远端目标分支，默认同名分支")
+    s.add_argument("--tag", help="只读比较同名 Git 标签，不能与分支参数混用")
+    s.add_argument("--expect-sha", help="绑定轨迹中的完整提交 SHA")
+    s.add_argument("--expect-tag-object", help="同时绑定标签对象编号，防止附注标签被替换")
     s = sp.add_parser("push", help="将本地分支的已提交内容推送到已配置的远端")
     s.add_argument("project")
     s.add_argument("-b", "--branch", help="本地分支，默认当前分支")
@@ -298,6 +307,7 @@ def main(argv: list[str] | None = None) -> int:
         elif a.cmd == "find":
             matches = core.search_projects(" ".join(a.keywords), a.group, a.tag, a.kind, a.missing, fuzzy=not a.strict)
             rows = [f"[{p['groupName']}] {p['ref']}  {p['name']}  {p['path']}"
+                    + (f"  [{p['matchSource']} · {p['matchedName']}]" if p.get("matchedName") else "")
                     + ("  [近似匹配]" if p.get("fuzzy") else "")
                     + ("  [目录缺失]" if not p["exists"] else "")
                     + ("  #" + " #".join(p["tags"]) if p["tags"] else "") for p in matches]
@@ -381,7 +391,9 @@ def main(argv: list[str] | None = None) -> int:
                     action = "已将原改动补交到"
                 elif r.get("recovered"):
                     action = "已核实提交"
-                label = f"{action} {r['branch']} · {r['sha']}"
+                label = f"{action} {r['branch'] or '分离的 HEAD'} · {r['sha']}"
+                if r.get("nextPreviewHint"):
+                    label += "\n" + r["nextPreviewHint"]
                 if r.get("originalCandidateSha"):
                     label += f"\n原候选 {r['originalCandidateSha']}"
                 label += f"\n{r['board']['message']}\n{r['board']['path']}"
@@ -397,12 +409,19 @@ def main(argv: list[str] | None = None) -> int:
             elif a.goal:
                 raise core.HubError("补记目标时请传入 --commit。")
             out(board.read(p), j)
+        elif a.cmd == "activity":
+            from hub import activity
+            r = activity.query(a.project, a.limit, all_projects=a.all)
+            out(r, j, activity.describe(r))
         elif a.cmd == "remote-status":
             from hub import remote_state
-            r = remote_state.inspect(core.find_project(a.project), a.branch, a.remote, a.to)
+            r = remote_state.inspect(core.find_project(a.project), a.branch, a.remote, a.to, tag=a.tag,
+                                     expected_sha=a.expect_sha, expected_tag_object=a.expect_tag_object)
             out(r, j, remote_state.describe(r))
             if not r["verified"]:
                 return 2
+            if r.get("matches") is False:
+                return 1
         elif a.cmd == "push":
             r = core.push_project(core.find_project(a.project), a.branch, a.remote, a.to, a.dry_run, a.preview_id,
                                   expected_sha=a.expect_sha, expected_destination=a.expect_destination)

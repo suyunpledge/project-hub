@@ -1365,6 +1365,9 @@ def _check_destination(remote, target, urls, expected):
 def validate_push_refs(path: str, branch: str, target: str) -> None:
     """Validate the source and destination once each, including same-name pushes."""
     for name in ((branch,) if branch == target else (branch, target)):
+        if isinstance(name, str) and name.startswith("refs/tags/"):
+            raise HubError("标签不能作为分支使用。请用 remote-status --tag 单独核实标签。",
+                           code="tag_is_not_branch")
         if (not name or not isinstance(name, str) or "\0" in name
                 or _run_git(path, "check-ref-format", "refs/heads/" + name).returncode):
             raise HubError("请选择有效的本地分支和目标分支。", code="invalid_branch")
@@ -1648,6 +1651,7 @@ def git_info(path: str, *, change_offset=0, change_limit=None) -> dict:
         if bare == "false":
             raise HubError("无法读取工作区状态：" + state.stderr.decode("utf-8", "replace").strip())
     branch = head = head_sha = upstream_remote = upstream_branch = ""
+    detached_commit = None
     branches = []
     for line in git(path, "for-each-ref", "--sort=-committerdate",
                     "--format=%(HEAD)\x1f%(refname:lstrip=2)\x1f%(refname:short)\x1f%(objectname:short)"
@@ -1656,7 +1660,8 @@ def git_info(path: str, *, change_offset=0, change_limit=None) -> dict:
         if not line:
             continue
         active, full_name, name, sha, full_sha, when, remote_name, remote_ref, subj = line.split("\x1f", 8)
-        branches.append({"name": name, "ref": "refs/heads/" + full_name, "sha": sha, "fullSha": full_sha,
+        branches.append({"name": full_name, "ref": "refs/heads/" + full_name, "sha": sha, "fullSha": full_sha,
+                         "revision": name if name == full_name else "refs/heads/" + full_name,
                          "when": when, "subject": subj})
         if active == "*":
             branch, head, head_sha = full_name, sha, full_sha
@@ -1664,14 +1669,19 @@ def git_info(path: str, *, change_offset=0, change_limit=None) -> dict:
                 upstream_remote, upstream_branch = remote_name, remote_ref[len("refs/heads/"):]
     if not branch:  # Detached HEAD and unborn branches have no current refs/heads entry.
         branch = git(path, "branch", "--show-current", check=False).strip()
-        head_sha = git(path, "rev-parse", "--verify", "--quiet", "HEAD", check=False).strip()
-        head = git(path, "rev-parse", "--short", head_sha).strip() if head_sha else ""
+        last = git(path, "log", "-1", "--no-show-signature", "--no-patch", "--format=%H%x00%h%x00%cr%x00%s",
+                   "HEAD", "--", check=False).rstrip("\n").split("\0", 3)
+        if len(last) == 4:
+            head_sha, head, when, subject = last
+            if not branch:
+                detached_commit = {"sha": head, "fullSha": head_sha, "when": when, "subject": subject}
     end = state.stdout.find(b"\0")
     header = state.stdout[:end].decode("utf-8", "replace") if end >= 0 else ""
     changes, total = _status_page(state.stdout, offset=change_offset, limit=change_limit, start=end + 1)
     counts = dict(re.findall(r"(ahead|behind) (\d+)", header))
     remote = git(path, "remote", "get-url", "origin", check=False).strip()
     return {"git": True, "branch": branch or "(detached)", "head": head, "headSha": head_sha or None, "branches": branches,
+            "detached": not branch, "detachedCommit": detached_commit,
             "upstreamRemote": upstream_remote, "upstreamBranch": upstream_branch,
             "changes": changes, "changeCount": total, "changeOffset": change_offset,
             "nextChangeOffset": change_offset + len(changes) if changes and change_offset + len(changes) < total else None,

@@ -52,6 +52,7 @@ def verify(setup, tmp):
         return json.loads(run(cli, *args, "--json", **kwargs))
 
     run(setup, *switches)
+    require((app / "app/hub/static/activity.js").is_file(), "missing activity view")
     require((app / "Uninstall.exe").stat().st_size < 1024 * 1024, "uninstall binary duplicated payload")
     detected = hub("environment", settings=env)["tools"]
     print("Auto:", {k: x["source"] for k, x in detected.items()})
@@ -90,12 +91,15 @@ def verify(setup, tmp):
         "package.json": '{"scripts":{"smoke":"node index.js"}}',
         "tsconfig.json": '{"compilerOptions":{"strict":true},"files":["check.ts"]}',
         "check.ts": "const value: number = 42;\n",
+        "README.md": "# NorthwindRocket\n",
         ".gitignore": "__pycache__/\n",
     }
     for name, content in sources.items():
         (repo / name).write_text(content, encoding="utf-8")
     project = hub("add", repo, "--name", "Offline Project")
     ref = "id:" + project["id"]
+    product, = hub("find", "NorthwindRocket", "--strict")
+    require(product["ref"] == ref and product["matchSource"] == "README.md", product)
     require(project["check"] == "tsc --noEmit", project)
     # Exercise the windowless launcher without opening a desktop window.
     run(app / "ProjectHub.exe", "tag", ref, "--add", "离线验证")
@@ -152,6 +156,18 @@ def verify(setup, tmp):
     require(hub("remote-status", ref)["status"] == "synced", "remote status")
     print("Private MinGit commit, board, preview, both local mirrors and receipt passed")
 
+    git("tag", "-a", "offline-test", "-m", "offline release")
+    git("push", tmp / "a.git", "refs/tags/offline-test")
+    trace = hub("activity", "--all", "--limit", "5")
+    latest = next(c for c in trace["commits"] if c["sha"] == commit["sha"])
+    require(latest["source"] == "hub" and latest["receipts"][0]["previewId"] == preview["previewId"], latest)
+    check = latest["tags"][0]["checkArguments"]
+    tags = hub("remote-status", ref, "--tag", check["tag"], "--expect-sha", check["expectedSha"],
+               "--expect-tag-object", check["expectedTagObject"], expected=1)
+    require([d["status"] for d in tags["destinations"]] == ["synced", "missing_tag"], tags)
+    require("nextPreviewArguments" not in tags and not tags["matches"], tags)
+    print("Product name, activity and independent per-mirror tag verification passed")
+
     # Use a local fixture to exercise the same isolated worker and lost-reply
     # recovery code as network drives, without requiring a live share in CI.
     (repo / "worker.txt").write_text("worker\n", encoding="utf-8")
@@ -193,7 +209,7 @@ if not replay['replayed'] or replay['sha'] != receipt['sha']:
             proc.stdin.flush()
             names = [t["name"] for t in json.loads(proc.stdout.readline())["result"]["tools"]]
             timeout.cancel()
-            require("hub_push" in names, names)
+            require("hub_push" in names and "hub_activity" in names, names)
             run(setup, *switches, expected=1)
             run(setup, *switches, "/uninstall", expected=1)
         finally:

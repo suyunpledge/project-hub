@@ -133,6 +133,7 @@
     <header class="home-head">
       <div><h1>项目总览</h1><p id="home-sub" role="status"></p></div>
       <div class="home-actions">
+        <button id="home-activity" class="glass" aria-haspopup="dialog"><svg class="ico"><use href="#i-history"/></svg>提交轨迹</button>
         <button id="home-scan" class="glass"><svg class="ico"><use href="#i-scan"/></svg>扫描目录</button>
         <button id="home-add" class="primary"><svg class="ico"><use href="#i-plus"/></svg>添加项目</button>
       </div>
@@ -248,7 +249,12 @@
     <div class="tab" id="tab-history" hidden>
       <div class="split">
         <div class="pane-left">
-          <div class="pane-tools"><svg class="ico muted"><use href="#i-branch"/></svg><select id="hist-ref"></select></div>
+          <div class="pane-tools history-tools">
+            <select id="hist-ref" aria-label="历史分支"></select>
+            <span id="hist-scope" class="small muted" hidden>所有工作树</span>
+            <button id="hist-activity" class="ghost small" aria-pressed="false">提交轨迹</button>
+            <button id="hist-refresh" type="button" class="ghost icon-only sm-icon" title="刷新历史" aria-label="刷新历史"><svg class="ico"><use href="#i-refresh"/></svg></button>
+          </div>
           <div id="hist-list" class="list timeline"></div>
           <div id="hist-pages" class="pane-tools" hidden><button id="hist-prev" class="ghost small">上一页</button>
             <span id="hist-range" class="hint"></span><button id="hist-next" class="ghost small">下一页</button></div>
@@ -337,6 +343,14 @@
   </div>
 </div>
 <div id="toast" role="status" aria-live="polite"></div>
+<dialog id="activity-dialog" aria-labelledby="activity-title">
+  <div class="dlg-head"><h3 id="activity-title">近期提交轨迹</h3>
+    <button id="activity-close" type="button" class="ghost icon-only sm-icon" aria-label="关闭提交轨迹"><svg class="ico"><use href="#i-x"/></svg></button>
+  </div>
+  <p id="activity-summary" class="hint" role="status"></p>
+  <div id="activity-list"></div>
+</dialog>
+<script src="/activity.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>
